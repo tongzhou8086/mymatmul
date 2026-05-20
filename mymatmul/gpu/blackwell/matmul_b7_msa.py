@@ -20,7 +20,7 @@ _CUBIN   = os.path.join(_GPU_DIR, f"_matmul_b7_msa_{SM_ARCH}.cubin")
 BM = 128
 NW = 4
 _BNS = [64, 128, 256]
-_BKS = [64, 128, 256]
+_BKS = [64, 128]
 _NSS = [2, 3, 4, 5]
 
 _MAX_SMEM = 200 * 1024
