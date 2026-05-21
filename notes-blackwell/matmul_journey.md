@@ -210,6 +210,45 @@ B[NS][BLOCK_K / 64][BLOCK_N][64]    // BF16, 128B-swizzled per (BN, 64) tile
 Total: `NS × (BM + BN) × BK × 2` bytes. The ring buffer holds A and B
 side-by-side; each stage gets contiguous A slot then contiguous B slot.
 
+#### Why the literal `64`?
+
+The rightmost `[64]` is **the K-width of one TMA sub-tile**, locked to
+SWIZZLE_128B. The math:
+
+```
+128-byte swizzle row ÷ 2 bytes-per-BF16 = 64 BF16 elements
+```
+
+So one swizzled row holds exactly 64 BF16 values — that's what the MMA
+descriptor's `SWIZZLE_128B` knows how to decode. If we used a different
+K-width here, the swizzle pattern would mis-align and the MMA would read
+garbage.
+
+`BLOCK_K` can be 64, 128, or 256 (autotuned), but it must be a *multiple*
+of 64 — enforced by `static_assert(BLOCK_K % 64 == 0)`. For BK=128 we
+load two 64-wide K-sub-tiles per LOAD_TILE (hence the `[BLOCK_K / 64]`
+dimension above).
+
+This 64 is BF16-specific. For other dtypes the constant would change:
+
+| dtype | bytes/elem | swizzled-row width |
+|-------|-----------|--------------------|
+| **BF16, FP16** | **2** | **64** ← what we use |
+| FP8 (e4m3, e5m2) | 1 | 128 |
+| TF32 (FP32 in tensor cores) | 4 | 32 |
+| INT8 | 1 | 128 |
+
+This is part of a broader trend in modern GPUs: **as the hardware bakes
+in more layout/swizzle/instruction primitives, the software has fewer
+knobs to tune.** Volta gave you `mma.sync.m16n8k16` and a *register* tile
+layout — the kernel chose how to feed it. Hopper introduced TMA and
+`wgmma` with SMEM descriptors that demand a specific 128B swizzle.
+Blackwell goes further: `tcgen05.mma` operates *out of TMEM* (a dedicated
+tensor-memory bank), and the MMA descriptor encodes layout, swizzle, AND
+the tile shape — so the kernel mostly has to match the hardware's
+expected layout, not choose it. The "64" here is one such hardware-baked
+constant: it's not free for us to pick.
+
 ### 4. Setup block (lines ~200–230)
 
 The "one-time" section. Read this with the load-bench-report's mbarrier
