@@ -40,6 +40,30 @@ Three phases:
 In steady state, exactly `NS` loads are in flight at all times. Deeper `NS` =
 more loads in flight = more latency hidden by GMEM bandwidth.
 
+### A note on TMA flavors
+
+PTX exposes **two** TMA variants with very different setup costs:
+
+| Flavor | PTX                                | Needs CUtensorMap? | What it can do |
+|--------|------------------------------------|---------------------|----------------|
+| 1D linear | `cp.async.bulk`                 | **No**              | Contiguous byte range — just src/dst pointers + size |
+| Tensor    | `cp.async.bulk.tensor.{1..5}d`  | **Yes**             | N-dim tile, per-dim strides, swizzle mode, OOB fill |
+
+The 128-byte `CUtensorMap` struct (built on the host via
+`cuTensorMapEncodeTiled`) encodes the tensor's base pointer, dimensions,
+strides, tile shape, swizzle mode (NONE / 32B / 64B / 128B), and
+out-of-bounds fill behavior. It's passed to the kernel as
+`const __grid_constant__ CUtensorMap A_tmap` and lives in constant memory.
+
+Our **matmul kernels** (`b5_tma`, `b6_ms`, `b7_msa`, `b8_wb`) use the *tensor*
+flavor because they need 2D tile coordinates and 128B SMEM swizzle (so the
+MMA descriptor can decode the layout). This microbenchmark uses the *linear*
+flavor — it's a 1D streaming copy with no swizzle, so no descriptor is
+needed. Both flavors share the same underlying DMA engine and mbarrier
+sync mechanism, so the bandwidth measurements here transfer directly to
+matmul tile loads (a 16 KB matmul A-sub-tile is the same 16 KB of HBM
+traffic whether routed through `bulk` or `bulk.tensor`).
+
 ### The one difference that matters
 
 Everything else is identical between the two kernels — same chunk size, same
