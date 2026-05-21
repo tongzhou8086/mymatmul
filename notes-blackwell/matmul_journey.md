@@ -12,14 +12,18 @@ our progression mirrors his v0 through v3. Performance side-by-side:
 |------------|-----------|-------------------------------------------|--------------|
 | b1_tc5     | v1a/b     | First working tcgen05.mma                 | ~250         |
 | b2_ms      | (part of v3) | cp.async multi-stage                   | ~400         |
-| **b5_tma** | **v2a/b** | TMA + 128B-swizzled SMEM                  | ~700         |
-| b6_ms      | (part of v3) | + multi-stage TMA prefetch (1 MMA flight) | ~810      |
-| **b7_msa** | **v3**    | + 2 MMAs in flight (`WAIT_MMA(prev)`)     | ~870         |
-| **b8_wb**  | (v3 epilogue) | + SMEM-staged coalesced write-back    | ~870         |
+| **b5_tma** | **v2a/b** | TMA + 128B-swizzled SMEM                  | 757          |
+| b6_ms      | (part of v3) | + multi-stage TMA prefetch (1 MMA flight) | 978       |
+| **b7_msa** | **v3**    | + 2 MMAs in flight (`WAIT_MMA(prev)`)     | 1092         |
+| b8_wb      | (v3 epilogue) | + SMEM-staged coalesced write-back    | 1087         |
+| **b12_ws** | **v4**    | + warp specialization (TMA / MMA warps)   | **1153**     |
 
-Past b8 there's a clear path to v4 (warp specialization, ~+15%), v5 (dual-SM,
-~+10%), v6 (persistent grid, ~+8%), v7 (tweaks). Those are sketched at the
-end as "what's next."
+Past b12 there's a clear path to v5 (dual-SM, ~+10%), v6 (persistent grid,
+~+8%), v7 (tweaks ~+3%). Those are sketched at the end as "what's next."
+
+Numbers above are from `bench.py` with the per-launch overhead (B-transpose,
+descriptor build) cached out — they reflect kernel-only time. cuBLAS BF16
+sits around 1700–1800 TFLOPS on this hardware, so b12_ws is ~65% of cuBLAS.
 
 ---
 
@@ -307,6 +311,46 @@ key trick is reusing the (now-dead) A/B SMEM region as the C staging area.
 
 ---
 
+## b12_ws — Warp specialization (the v4 step)
+
+**Goal:** overlap the *issue side* of TMA and MMA.
+
+In b8, a single thread (warp 0's elected lane) issued BOTH TMA descriptors
+AND tcgen05.mma calls each iteration.  Even though both are async, the
+issuer-thread itself spent cycles alternating between roles — fetch a TMA
+descriptor, issue it, then fetch an MMA descriptor, issue it, then back.
+
+b12 splits these roles across two dedicated warps:
+
+| Warp | Role | Waits on | Issues |
+|------|------|----------|--------|
+| 0    | TMA  | `mma_done[slot]` (slot free) | `cp.async.bulk.tensor` + arrive_expect_tx |
+| 1    | MMA  | `tile_ready[slot]` (data ready) | `tcgen05.mma` + commit |
+| 2,3  | idle during main loop, active in epilogue | — | — |
+
+Each warp runs its own steady-state loop, decoupled via the existing
+mbarrier pair.  They can progress concurrently — warp 0 issuing the next
+TMA while warp 1 is partway through issuing the current MMA.
+
+**Cross-warp converge at end:** after the MMA warp issues its last
+`tcgen05.mma`, it fires ONE more `tcgen05.commit(&all_mmas_done)` — a
+deferred arrival that fires when ALL the preceding MMAs from this thread
+have retired.  All warps wait on `all_mmas_done` before the epilogue
+(which uses all 128 threads as before).
+
+**Bug found during construction:** the LOAD_TILE/MMA_ASYNC macros from b8
+had `if (warp_id == 0 && elect_sync())` baked inside.  Calling MMA_ASYNC
+from warp 1 turned it into a silent no-op → MMAs never issued → TMA warp
+deadlocked.  Fixed by dropping the inner warp gate (the macros are now
+called only from inside the right warp's branch).
+
+**Perf at 8192³: 1153 TFLOPS, +6% over b8_wb.** Smaller than gau-nernst's
+v3→v4 (+29%), likely because we haven't tuned `setmaxnreg` to redistribute
+registers between the TMA warp (needs few) and MMA warp (needs many).
+Future work.
+
+---
+
 ## Sidequests (b9_csa, b10_cl, b11_mc)
 
 Three experiments that didn't end up winning, but are recorded for the
@@ -378,14 +422,22 @@ prefetch ordering — small things that compound. Expected gain: ~+3%.
 
 ## Numbers summary
 
-B200, BF16, square M=N=K, median TFLOPS:
+B200, BF16, square M=N=K, median TFLOPS via `bench.py` with B-transpose +
+TMA descriptors cached out of the timed window (so these are kernel-only):
 
 | Kernel  | 2048  | 4096  | 8192  | % of cuBLAS |
-|---------|-------|-------|-------|--------------|
-| b5_tma  | ~250  | ~530  | ~700  | ~40% |
-| b6_ms   | ~330  | ~640  | ~810  | ~47% |
-| b7_msa  | 373   | 711   | 869   | ~50% |
-| b8_wb   | 373   | 702   | 867   | ~50% |
+|---------|-------|-------|-------|-------------|
+| b5_tma  |  508  |  671  |  757  | ~44% |
+| b6_ms   |  622  |  918  |  978  | ~57% |
+| b7_msa  |  728  | 1057  | 1092  | ~64% |
+| b8_wb   |  673  | 1040  | 1087  | ~63% |
+| b12_ws  |  729  | 1128  | 1153  | ~67% |
 
 For reference, gau-nernst's v7 reaches ~1316 TFLOPS at 8192³, and cuBLAS BF16
 on B200 is in the ~1700–1800 TFLOPS range.
+
+Note: b8_wb is ~0.5% slower than b7_msa at 8192 despite the "better"
+SMEM-staged epilogue.  At large M the epilogue is a tiny fraction of total
+time, so the extra `__syncthreads` + SMEM-staging cost slightly outweighs
+its coalescing benefit.  At smaller M (e.g. 2048: b7 728, b8 673) the
+regression is more visible because the epilogue is a larger relative slice.
