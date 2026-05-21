@@ -307,6 +307,34 @@ The curves cleanly separate two regimes:
 - **Crossover at ~7 KB**, very close to the prior estimate from the
   coarse sweep.
 
+The plot also overlays a **256-threads/CTA** variant for both mechanisms
+(dashed lines). The TMA curves overlap exactly with the 128-thread ones —
+TMA only ever uses 1 issuer thread, so threads/CTA is irrelevant to its
+bandwidth. The cp.async-256 curve also sits right on top of cp.async-128
+(sometimes slightly worse at small chunks due to register/launch
+overhead). **Doubling the issuer count does NOT raise the cp.async
+ceiling**, which means ~3.95 TB/s isn't set by per-CTA LSU issue rate but
+by something further down the stack (most likely per-SM HBM/L2 client
+bandwidth, since we launch exactly 1 CTA per SM). To push past it you'd
+need to co-locate multiple CTAs on each SM — out of scope for this
+microbench.
+
+### Discrepancy with SemiAnalysis's Blackwell teardown
+
+The [SemiAnalysis Blackwell tensor-core dissection](https://newsletter.semianalysis.com/p/dissecting-nvidia-blackwell-tensor)
+reports cp.async (LDGSTS) peaking at ~6.6 TB/s at 32 KiB in-flight per CTA —
+substantially higher than our 3.95 TB/s ceiling. Our 256-threads/CTA test
+rules out thread-count as the explanation. The most likely remaining
+factors are:
+
+- Multiple CTAs per SM (they may have measured at higher occupancy).
+- L2-resident working set (a smaller benchmark would hit L2 hits, not HBM).
+- A different "in-flight bytes" axis interpretation.
+
+For our matmul use case the gap is moot — at the ~16 KB tile size of
+our actual matmul kernels, even SemiAnalysis's curves show TMA
+substantially ahead, matching our directional conclusion.
+
 ### 3d. What 1MB → 2MB tells us
 
 Doubling per-CTA work boosts numbers by 6–13%, with the biggest gains on

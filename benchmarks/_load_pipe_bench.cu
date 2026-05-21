@@ -32,7 +32,7 @@
 #include <stdint.h>
 #include <cuda_runtime.h>
 
-constexpr int THREADS = 128;
+// THREADS is now a template parameter (TPB) — see kernel signatures.
 
 // ─── PTX wrappers ──────────────────────────────────────────────────────────
 
@@ -95,12 +95,12 @@ __device__ __forceinline__ void cp_async_16B(uint32_t smem_dst, const void* gmem
 // during LOAD; the hardware DMA does the data movement out of band.
 // Sync = one mbarrier per slot, with phase parity.
 
-template <int CHUNK_BYTES, int NS>
+template <int CHUNK_BYTES, int NS, int TPB>
 __device__ __forceinline__ void load_tma_impl(
     const float* in, float* out, int n_chunks
 ) {
     constexpr int CHUNK_F32 = CHUNK_BYTES / 4;
-    constexpr int F32_PER_THREAD = CHUNK_F32 / THREADS;
+    constexpr int F32_PER_THREAD = CHUNK_F32 / TPB;
 
     extern __shared__ __align__(128) char smem[];
     __shared__ uint64_t mbar[NS];
@@ -145,7 +145,7 @@ __device__ __forceinline__ void load_tma_impl(
         float* sm = (float*)(smem + slot * CHUNK_BYTES);
         #pragma unroll
         for (int i = 0; i < F32_PER_THREAD; i++) {
-            acc += sm[threadIdx.x + i * THREADS];
+            acc += sm[threadIdx.x + i * TPB];
         }
 
         // Re-issue same slot with next-but-NS-ahead chunk, if any.
@@ -157,7 +157,7 @@ __device__ __forceinline__ void load_tma_impl(
         }
     }
 
-    out[blockIdx.x * THREADS + threadIdx.x] = acc;
+    out[blockIdx.x * TPB + threadIdx.x] = acc;
 }
 
 
@@ -172,15 +172,15 @@ __device__ __forceinline__ void load_tma_impl(
 // Because wait_group's depth is global (not per-slot), drain phase needs
 // a staircased argument — hence the explicit steady + drain split.
 
-template <int CHUNK_BYTES, int NS>
+template <int CHUNK_BYTES, int NS, int TPB>
 __device__ __forceinline__ void load_cpa_impl(
     const float* in, float* out, int n_chunks
 ) {
     constexpr int CHUNK_F32       = CHUNK_BYTES / 4;
-    constexpr int F32_PER_THREAD  = CHUNK_F32 / THREADS;
-    constexpr int LDS_PER_THREAD  = CHUNK_BYTES / (THREADS * 16);
-    static_assert(LDS_PER_THREAD * THREADS * 16 == CHUNK_BYTES,
-                  "CHUNK_BYTES must be a multiple of THREADS*16");
+    constexpr int F32_PER_THREAD  = CHUNK_F32 / TPB;
+    constexpr int LDS_PER_THREAD  = CHUNK_BYTES / (TPB * 16);
+    static_assert(LDS_PER_THREAD * TPB * 16 == CHUNK_BYTES,
+                  "CHUNK_BYTES must be a multiple of TPB*16");
 
     extern __shared__ __align__(128) char smem[];
     const uint32_t SMEM = (uint32_t)__cvta_generic_to_shared(smem);
@@ -194,7 +194,7 @@ __device__ __forceinline__ void load_cpa_impl(
         uint32_t    dst0 = SMEM + s * CHUNK_BYTES + threadIdx.x * 16;
         #pragma unroll
         for (int i = 0; i < LDS_PER_THREAD; i++) {
-            cp_async_16B(dst0 + i * THREADS * 16, src + i * THREADS * 16);
+            cp_async_16B(dst0 + i * TPB * 16, src + i * TPB * 16);
         }
         CP_ASYNC_COMMIT();
     }
@@ -209,7 +209,7 @@ __device__ __forceinline__ void load_cpa_impl(
         float* sm = (float*)(smem + slot * CHUNK_BYTES);
         #pragma unroll
         for (int i = 0; i < F32_PER_THREAD; i++) {
-            acc += sm[threadIdx.x + i * THREADS];
+            acc += sm[threadIdx.x + i * TPB];
         }
 
         // Re-issue this slot with chunk k.
@@ -217,7 +217,7 @@ __device__ __forceinline__ void load_cpa_impl(
         uint32_t    dst0 = SMEM + slot * CHUNK_BYTES + threadIdx.x * 16;
         #pragma unroll
         for (int i = 0; i < LDS_PER_THREAD; i++) {
-            cp_async_16B(dst0 + i * THREADS * 16, src + i * THREADS * 16);
+            cp_async_16B(dst0 + i * TPB * 16, src + i * TPB * 16);
         }
         CP_ASYNC_COMMIT();
     }
@@ -234,43 +234,55 @@ __device__ __forceinline__ void load_cpa_impl(
         float* sm = (float*)(smem + slot * CHUNK_BYTES);
         #pragma unroll
         for (int i = 0; i < F32_PER_THREAD; i++) {
-            acc += sm[threadIdx.x + i * THREADS];
+            acc += sm[threadIdx.x + i * TPB];
         }
     }
 
-    out[blockIdx.x * THREADS + threadIdx.x] = acc;
+    out[blockIdx.x * TPB + threadIdx.x] = acc;
 }
 
 
 // ═══════════════════════════════════════════════════════════════════════════
-//   Launcher instantiations
+//   Launcher instantiations  (kernel pair per (CHUNK_BYTES, NS, TPB))
 // ═══════════════════════════════════════════════════════════════════════════
-// Kernels can't be templated when called from the driver API, so we
-// macro-expand a uniquely-named symbol per (CHUNK_BYTES, NS) pair.
 
-#define MAKE_PAIR(CB, NS_)                                                       \
-extern "C" __global__ __launch_bounds__(THREADS, 1)                              \
-void load_tma_cb##CB##_ns##NS_(const float* in, float* out, int n) {             \
-    load_tma_impl<CB, NS_>(in, out, n);                                          \
-}                                                                                \
-extern "C" __global__ __launch_bounds__(THREADS, 1)                              \
-void load_cpa_cb##CB##_ns##NS_(const float* in, float* out, int n) {             \
-    load_cpa_impl<CB, NS_>(in, out, n);                                          \
+#define MAKE_PAIR(CB, NS_, TPB_)                                                       \
+extern "C" __global__ __launch_bounds__(TPB_, 1)                                       \
+void load_tma_cb##CB##_ns##NS_##_t##TPB_(const float* in, float* out, int n) {         \
+    load_tma_impl<CB, NS_, TPB_>(in, out, n);                                          \
+}                                                                                      \
+extern "C" __global__ __launch_bounds__(TPB_, 1)                                       \
+void load_cpa_cb##CB##_ns##NS_##_t##TPB_(const float* in, float* out, int n) {         \
+    load_cpa_impl<CB, NS_, TPB_>(in, out, n);                                          \
 }
 
-#define ROW(CB) MAKE_PAIR(CB, 2) MAKE_PAIR(CB, 4) MAKE_PAIR(CB, 8)
+// 128-thread instantiations — original sweep.
+#define ROW128(CB) MAKE_PAIR(CB, 2, 128) MAKE_PAIR(CB, 4, 128) MAKE_PAIR(CB, 8, 128)
+ROW128(2048)
+ROW128(4096)
+ROW128(8192)
+ROW128(12288)
+ROW128(16384)
+ROW128(20480)
+ROW128(24576)
+ROW128(28672)
+ROW128(32768)
+ROW128(36864)
+ROW128(40960)
 
-ROW(2048)
-ROW(4096)
-ROW(8192)
-ROW(12288)
-ROW(16384)
-ROW(20480)
-ROW(24576)
-ROW(28672)
-ROW(32768)
-ROW(36864)
-ROW(40960)
+// 256-thread instantiations — NS=4 only, chunks ≥ 4 KB (cp.async needs ≥ TPB*16).
+#define ROW256(CB) MAKE_PAIR(CB, 4, 256)
+ROW256(4096)
+ROW256(8192)
+ROW256(12288)
+ROW256(16384)
+ROW256(20480)
+ROW256(24576)
+ROW256(28672)
+ROW256(32768)
+ROW256(36864)
+ROW256(40960)
 
-#undef ROW
+#undef ROW128
+#undef ROW256
 #undef MAKE_PAIR

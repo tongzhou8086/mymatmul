@@ -63,10 +63,10 @@ err, mod = cudrvr.cuModuleLoad(_CUBIN.encode()); _chk(err, "moduleLoad")
 # ── Allocate buffers (reused across all configs) ─────────────────────────────
 total_floats = NUM_CTAS * (TOTAL_BYTES_PER_CTA // 4)
 in_tensor    = torch.randn(total_floats, device="cuda", dtype=torch.float32)
-out_tensor   = torch.empty(NUM_CTAS * THREADS, device="cuda", dtype=torch.float32)
+out_tensor   = torch.empty(NUM_CTAS * 256, device="cuda", dtype=torch.float32)  # sized for max TPB
 
 
-def run_one(kname, chunk_bytes, ns):
+def run_one(kname, chunk_bytes, ns, threads=128):
     err, fn = cudrvr.cuModuleGetFunction(mod, kname.encode()); _chk(err, f"getFn({kname})")
     smem_bytes = ns * chunk_bytes
     # Always raise the dynamic-SMEM cap. Default per-arch can be below 48 KB
@@ -96,7 +96,7 @@ def run_one(kname, chunk_bytes, ns):
         (err,) = cudrvr.cuLaunchKernel(
             fn,
             NUM_CTAS, 1, 1,    # grid
-            THREADS, 1, 1,     # block
+            threads, 1, 1,     # block
             smem_bytes,
             0,                 # default stream
             args, 0)
@@ -132,8 +132,8 @@ for cb in CHUNK_BYTES_SET:
         if ns * cb > _MAX_SMEM:
             row.append(f"  --   --")
             continue
-        tma_gbps = run_one(f"load_tma_cb{cb}_ns{ns}", cb, ns)
-        cpa_gbps = run_one(f"load_cpa_cb{cb}_ns{ns}", cb, ns)
+        tma_gbps = run_one(f"load_tma_cb{cb}_ns{ns}_t128", cb, ns, 128)
+        cpa_gbps = run_one(f"load_cpa_cb{cb}_ns{ns}_t128", cb, ns, 128)
         row.append(f"{tma_gbps:6.0f} {cpa_gbps:5.0f}")
     print(" | ".join(row))
 
@@ -144,12 +144,16 @@ print(f"\nB200 HBM3e peak: ~8000 GB/s (theoretical), ~6000–7000 GB/s sustained
 PLOT_CHUNKS_KB = [4, 8, 12, 16, 20, 24, 28, 32, 36, 40]
 PLOT_NS = 4
 print(f"\nSweeping NS={PLOT_NS} for plot...")
-tma_pts, cpa_pts = [], []
+tma128, cpa128, tma256, cpa256 = [], [], [], []
 for kb in PLOT_CHUNKS_KB:
     cb = kb * 1024
-    tma_pts.append(run_one(f"load_tma_cb{cb}_ns{PLOT_NS}", cb, PLOT_NS))
-    cpa_pts.append(run_one(f"load_cpa_cb{cb}_ns{PLOT_NS}", cb, PLOT_NS))
-    print(f"  CHUNK={kb:2d}K  TMA={tma_pts[-1]:6.0f}  cpa={cpa_pts[-1]:6.0f}")
+    tma128.append(run_one(f"load_tma_cb{cb}_ns{PLOT_NS}_t128", cb, PLOT_NS, 128))
+    cpa128.append(run_one(f"load_cpa_cb{cb}_ns{PLOT_NS}_t128", cb, PLOT_NS, 128))
+    tma256.append(run_one(f"load_tma_cb{cb}_ns{PLOT_NS}_t256", cb, PLOT_NS, 256))
+    cpa256.append(run_one(f"load_cpa_cb{cb}_ns{PLOT_NS}_t256", cb, PLOT_NS, 256))
+    print(f"  CHUNK={kb:2d}K  "
+          f"TMA-128={tma128[-1]:6.0f}  cpa-128={cpa128[-1]:6.0f}  "
+          f"TMA-256={tma256[-1]:6.0f}  cpa-256={cpa256[-1]:6.0f}")
 
 # Persist raw data so plotting can happen on any node with matplotlib.
 import json
@@ -160,8 +164,10 @@ with open(data_path, "w") as f:
         "ns": PLOT_NS,
         "total_mb_per_cta": TOTAL_BYTES_PER_CTA >> 20,
         "num_ctas": NUM_CTAS,
-        "tma": tma_pts,
-        "cpa": cpa_pts,
+        "tma_128": tma128,
+        "cpa_128": cpa128,
+        "tma_256": tma256,
+        "cpa_256": cpa256,
     }, f, indent=2)
 print(f"\nData saved to {data_path}")
 print("Plot via:  python -m benchmarks.plot_load_pipe")
