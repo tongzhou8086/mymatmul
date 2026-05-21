@@ -350,14 +350,55 @@ from warp 1 turned it into a silent no-op → MMAs never issued → TMA warp
 deadlocked.  Fixed by dropping the inner warp gate (the macros are now
 called only from inside the right warp's branch).
 
-**Perf at 8192³: 1153 TFLOPS, +6% over b8_wb.** Smaller than gau-nernst's
-v3→v4 (+29%), likely because we haven't tuned `setmaxnreg` to redistribute
-registers between the TMA warp (needs few) and MMA warp (needs many).
-Future work.
+**Perf at 8192³: 1148 TFLOPS, +6% over b8_wb.** Smaller than gau-nernst's
+v3→v4 (+29%) — the headline-Blackwell follow-ons (cta_group::2 MMA,
+persistent grid) likely account for most of that remaining gap.
+
+### Resource accounting (the autotune picks the same config for every M)
+
+The b12_ws (and b13/b14) autotune picks **BN=256, BK=64, NS=4** for every
+size from 2048 → 8192.  Per-CTA resource use:
+
+| Resource | Used | B200 per-SM cap | Max CTAs/SM |
+|----------|------|------------------|-------------|
+| **SMEM** (dynamic) | NS·(BM+BN)·BK·2 = **192 KB** | 228 KB | **1 ← binding** |
+| Registers (actual from `cuobjdump`) | 31 / thread × 128 = 3968 | 65536 | ~16 |
+| Threads | 128 (= 4 warps × 32) | 1024-2048 | many |
+
+So we run **1 CTA per SM**, **limited by SMEM, not registers**.  The
+compiler picked a tight 31-regs/thread allocation that leaves the
+register file nearly empty — which is why our `b14_smr` (setmaxnreg
+register redistribution) was a no-op: there are no spare registers in
+any warp to redistribute.
+
+### Why 2 CTAs/SM isn't easily reachable
+
+To fit two CTAs in 228 KB SMEM, each would need ≤ 114 KB.  With
+(BM=128, BK=64) the per-stage cost is `(BM + BN) · BK · 2`, so we'd need:
+
+- `NS=4, BN=256` → 192 KB → 1 CTA/SM (current best)
+- `NS=2, BN=256` → 96 KB → fits 2 CTAs/SM, but loses pipeline depth
+- `NS=4, BN=64` → 96 KB → fits 2 CTAs/SM, but tiny output tile
+
+The autotuner already swept these; the larger tile + deeper pipeline
+**at 1 CTA/SM beats both smaller-tile configs that achieve 2 CTAs/SM**.
+The pipeline depth and tile size matter more than the occupancy.
+
+### What this implies for future work
+
+- **setmaxnreg redistribution alone is dead** for our kernel — we have
+  no surplus registers in any warp.  It only becomes useful with
+  `LB_MIN_BLOCKS=2` (forcing 2 CTAs/SM by accepting a smaller tile),
+  which we've shown is a losing trade.
+- **Future wins must make each CTA's work cheaper or faster**, not pack
+  more CTAs in.  This is exactly the angle of **persistent grid** (each
+  CTA does multiple output tiles, amortizing setup + improving wave
+  utilization) and **dual-SM MMA `cta_group::2`** (two SMs cooperate on
+  one MMA, halving the per-SM compute).
 
 ---
 
-## Sidequests (b9_csa, b10_cl, b11_mc)
+## Sidequests (b9_csa, b10_cl, b11_mc, b14_smr)
 
 Three experiments that didn't end up winning, but are recorded for the
 lessons they taught:
@@ -380,6 +421,14 @@ lessons they taught:
   - NS≥4 trips a per-cluster concurrent-multicast limit (NS≤3 only)
   - Multicast *alone* (without `cta_group::2`) is a perf regression at large
     sizes because the NS=3 cap costs more than the bandwidth wins
+
+- **b14_smr** — b12_ws + `setmaxnreg.dec/inc` register redistribution
+  between the TMA and MMA warps.  Null result: the kernel uses only 31
+  regs/thread (compiler-chosen, well under the 255 cap) so there are no
+  surplus registers in any warp to redistribute.  setmaxnreg would only
+  help if combined with `LB_MIN_BLOCKS=2` (forcing 2 CTAs/SM by accepting
+  a smaller tile), which the autotune already shows is a losing trade
+  (smaller tile beats higher occupancy in our regime).
 
 ---
 
