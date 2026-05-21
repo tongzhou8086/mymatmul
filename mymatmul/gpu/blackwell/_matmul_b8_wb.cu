@@ -207,21 +207,30 @@ __device__ __forceinline__ void b8_wb_impl(
 
     // ── One-time setup ──────────────────────────────────────────────────────
     //
-    // mma_done_mbar[NS-1] is pre-arrived: it's the one we wait on in iter 0
-    // (WAIT_ON_MMA(prev=NS-1)) before any MMA has been issued.  The other
-    // slots' first wait happens AFTER their iter-0 commit, so no pre-arrive
-    // needed for them (and pre-arriving them would shift their phase counter
-    // out of sync with the user-space tracker).
+    // mbarrier_init sets each barrier to {arrival_count=1, tx_count=0, parity=0}.
+    // When BOTH counters reach 0, the hardware atomically flips parity AND
+    // resets the counters back to {1, 0, !parity} — that's the auto-reset
+    // that lets us reuse the same mbarrier across NS K-iters per slot.
+    //
+    // Pre-arrive trick for mma_done_mbar[NS-1]:
+    //   iter 0's WAIT_ON_MMA(prev=NS-1) runs before any real MMA has been
+    //   issued on that slot.  We pre-fire ONE mbarrier.arrive immediately
+    //   after init, which decrements arrival 1→0; both counters now 0, so
+    //   parity flips to 1 and the mbarrier auto-resets.  The slot now sits
+    //   in the "phase 0 has completed" state, so the first WAIT(phase=0)
+    //   returns immediately — no branch needed for the iter-0 boundary.
+    //   (Pre-arriving the other slots would put them out of phase with our
+    //   software mirror, so we don't.)
     if (warp_id == 0 && elect_sync()) {
         #pragma unroll
         for (int s = 0; s < NUM_STAGES; s++) {
             mbarrier_init((uint32_t)__cvta_generic_to_shared(&tile_ready_mbar[s]), 1);
             mbarrier_init((uint32_t)__cvta_generic_to_shared(&mma_done_mbar[s]),   1);
         }
-        // Pre-arrive only the slot whose first wait happens with no prior commit.
         asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];"
                      :: "r"((uint32_t)__cvta_generic_to_shared(&mma_done_mbar[NUM_STAGES - 1]))
                      : "memory");
+        // Publish init+arrive to other threads before they reach __syncthreads.
         asm volatile("fence.mbarrier_init.release.cluster;");
     } else if (warp_id == 1) {
         tcgen05_alloc((uint32_t)__cvta_generic_to_shared(tmem_addr_holder), BLOCK_N);
@@ -229,7 +238,9 @@ __device__ __forceinline__ void b8_wb_impl(
     __syncthreads();
     const uint32_t taddr = tmem_addr_holder[0];
 
-    // Per-slot parity counters (in registers): which phase to wait for next.
+    // Software mirrors of each mbarrier's internal parity bit.  The hardware
+    // flips its own parity on phase completion; we flip ours after WAIT
+    // returns so the next WAIT passes the right argument to try_wait.parity.
     uint32_t tile_ready_phase[NUM_STAGES] = {};
     uint32_t mma_done_phase  [NUM_STAGES] = {};
     const uint32_t idesc = make_idesc_bf16(BLOCK_M, BLOCK_N);
