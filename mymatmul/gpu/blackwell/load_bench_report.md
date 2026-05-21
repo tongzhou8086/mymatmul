@@ -281,7 +281,33 @@ This is what each CTA loads from A in a typical matmul iteration
 | 16 KB | **4494** / 3966| **6322** / 3961| **6474** / 3915|
 | 32 KB | **6122** / 3853| **6715** / 3853|     —          |
 
-### 3c. What 1MB → 2MB tells us
+### 3c. Throughput vs chunk size at NS=4 (visual)
+
+![Throughput vs chunk size](./load_bench_throughput.png)
+
+Same sweep at finer resolution (4 KB increments) with NS fixed to 4 and
+2 MB per CTA:
+
+| CHUNK (KB) |  4  |  8  | 12  | 16  | 20  | 24  | 28  | 32  | 36  | 40  |
+|-----------:|----:|----:|----:|----:|----:|----:|----:|----:|----:|----:|
+| TMA bulk   |2959 |4656 |5615 |6367 |6298 |6403 |6619 |6682 |6626 |6608 |
+| cp.async.cg|3961 |3966 |3951 |3961 |3950 |3951 |3953 |3853 |3793 |3732 |
+
+The curves cleanly separate two regimes:
+
+- **TMA** rises sharply from 4 KB to ~16 KB (descriptor cost amortizing
+  over larger transfers), then plateaus around **6.6 TB/s** — that's
+  ~82% of the 8 TB/s HBM3e theoretical peak. Past 16 KB, further chunk
+  growth doesn't help because we're already HBM-bandwidth bound.
+- **cp.async** is essentially flat at **~3.95 TB/s** from 4 KB through
+  28 KB, then *decreases slightly* above 32 KB. The flat region is the
+  LSU issue-rate ceiling; the slow decline above 32 KB is most likely
+  register pressure from the deeply unrolled per-thread load loop (40 KB
+  / 128 / 16 = 20 cp.async instructions per thread per LOAD).
+- **Crossover at ~7 KB**, very close to the prior estimate from the
+  coarse sweep.
+
+### 3d. What 1MB → 2MB tells us
 
 Doubling per-CTA work boosts numbers by 6–13%, with the biggest gains on
 **large-chunk TMA** configs (TMA-32K-NS=4: 6099 → 6715, +10%). The mechanism

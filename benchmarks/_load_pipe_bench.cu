@@ -263,8 +263,14 @@ void load_cpa_cb##CB##_ns##NS_(const float* in, float* out, int n) {            
 ROW(2048)
 ROW(4096)
 ROW(8192)
+ROW(12288)
 ROW(16384)
+ROW(20480)
+ROW(24576)
+ROW(28672)
 ROW(32768)
+ROW(36864)
+ROW(40960)
 
 #undef ROW
 #undef MAKE_PAIR

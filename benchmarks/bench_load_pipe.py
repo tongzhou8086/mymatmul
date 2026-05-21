@@ -69,8 +69,9 @@ out_tensor   = torch.empty(NUM_CTAS * THREADS, device="cuda", dtype=torch.float3
 def run_one(kname, chunk_bytes, ns):
     err, fn = cudrvr.cuModuleGetFunction(mod, kname.encode()); _chk(err, f"getFn({kname})")
     smem_bytes = ns * chunk_bytes
-    # B200 default static SMEM cap is 48 KB; raise it for larger NS*CHUNK_BYTES.
-    if smem_bytes > 48 * 1024:
+    # Always raise the dynamic-SMEM cap. Default per-arch can be below 48 KB
+    # and the exact-48-KB case fails without an explicit setAttribute call.
+    if smem_bytes > 0:
         (err,) = cudrvr.cuFuncSetAttribute(
             fn,
             cudrvr.CUfunction_attribute.CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
@@ -109,7 +110,7 @@ def run_one(kname, chunk_bytes, ns):
     err, ms = cudrvr.cuEventElapsedTime(evt_a, evt_b); _chk(err)
     cudrvr.cuEventDestroy(evt_a); cudrvr.cuEventDestroy(evt_b)
 
-    bytes_per_iter = NUM_CTAS * TOTAL_BYTES_PER_CTA
+    bytes_per_iter = NUM_CTAS * n_chunks * chunk_bytes  # actual bytes loaded
     gbps = bytes_per_iter * ITERS / (ms / 1e3) / 1e9
     return gbps
 
@@ -137,3 +138,30 @@ for cb in CHUNK_BYTES_SET:
     print(" | ".join(row))
 
 print(f"\nB200 HBM3e peak: ~8000 GB/s (theoretical), ~6000–7000 GB/s sustained")
+
+
+# ─── Throughput vs chunk-size plot (NS=4 fixed) ─────────────────────────────
+PLOT_CHUNKS_KB = [4, 8, 12, 16, 20, 24, 28, 32, 36, 40]
+PLOT_NS = 4
+print(f"\nSweeping NS={PLOT_NS} for plot...")
+tma_pts, cpa_pts = [], []
+for kb in PLOT_CHUNKS_KB:
+    cb = kb * 1024
+    tma_pts.append(run_one(f"load_tma_cb{cb}_ns{PLOT_NS}", cb, PLOT_NS))
+    cpa_pts.append(run_one(f"load_cpa_cb{cb}_ns{PLOT_NS}", cb, PLOT_NS))
+    print(f"  CHUNK={kb:2d}K  TMA={tma_pts[-1]:6.0f}  cpa={cpa_pts[-1]:6.0f}")
+
+# Persist raw data so plotting can happen on any node with matplotlib.
+import json
+data_path = os.path.join(_HERE, "_load_pipe_data.json")
+with open(data_path, "w") as f:
+    json.dump({
+        "chunks_kb": PLOT_CHUNKS_KB,
+        "ns": PLOT_NS,
+        "total_mb_per_cta": TOTAL_BYTES_PER_CTA >> 20,
+        "num_ctas": NUM_CTAS,
+        "tma": tma_pts,
+        "cpa": cpa_pts,
+    }, f, indent=2)
+print(f"\nData saved to {data_path}")
+print("Plot via:  python -m benchmarks.plot_load_pipe")
