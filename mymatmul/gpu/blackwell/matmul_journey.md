@@ -1,0 +1,352 @@
+# Blackwell Matmul Journey — How b8_wb Was Built
+
+A step-by-step walk through how each kernel in the `mymatmul/gpu/blackwell/`
+sequence builds on the previous one to land at b8_wb (~870 TFLOPS at
+8192³ BF16, ~40% of B200 peak). Use this as the "what is this code doing
+and why" reference when re-reading the kernels.
+
+The reference is gau-nernst's [B200 matmul series](https://gau-nernst.github.io/tcgen05/);
+our progression mirrors his v0 through v3. Performance side-by-side:
+
+| Our kernel | gau-nernst | What it adds                              | 8192³ TFLOPS |
+|------------|-----------|-------------------------------------------|--------------|
+| b1_tc5     | v1a/b     | First working tcgen05.mma                 | ~250         |
+| b2_ms      | (part of v3) | cp.async multi-stage                   | ~400         |
+| **b5_tma** | **v2a/b** | TMA + 128B-swizzled SMEM                  | ~700         |
+| b6_ms      | (part of v3) | + multi-stage TMA prefetch (1 MMA flight) | ~810      |
+| **b7_msa** | **v3**    | + 2 MMAs in flight (`WAIT_MMA(prev)`)     | ~870         |
+| **b8_wb**  | (v3 epilogue) | + SMEM-staged coalesced write-back    | ~870         |
+
+Past b8 there's a clear path to v4 (warp specialization, ~+15%), v5 (dual-SM,
+~+10%), v6 (persistent grid, ~+8%), v7 (tweaks). Those are sketched at the
+end as "what's next."
+
+---
+
+## The four moving parts
+
+Every kernel in this series has the same four operations in its K-loop:
+
+```
+┌────────────────┐   ┌────────────────┐   ┌────────────────┐
+│   LOAD_TILE    │   │   MMA_ASYNC    │   │   EPILOGUE     │
+│                │   │                │   │                │
+│ GMEM A,B → SMEM│ → │ SMEM → TMEM    │ → │ TMEM → GMEM C  │
+│ (TMA bulk DMA) │   │ (tcgen05.mma)  │   │                │
+└────────────────┘   └────────────────┘   └────────────────┘
+```
+
+The journey is about overlapping these three phases more and more aggressively.
+
+---
+
+## b5_tma — TMA + 128B-swizzled SMEM (the foundation)
+
+**Goal:** get a *working* TMA-based matmul that uses the SWIZZLE_128B SMEM
+layout the MMA descriptor expects.
+
+**Key concept:** the MMA reads SMEM via a 64-bit **matrix descriptor** that
+encodes a base address, a stride, and a swizzle mode. TMA writes SMEM with
+matching swizzle. If both agree on SWIZZLE_128B, the MMA reads correctly
+without any software shuffling.
+
+**Structure:**
+```cpp
+for (k = 0; k < num_tiles; k++) {
+    LOAD_TILE(slot, k * BLOCK_K)   // TMA bulk → SMEM, signals mbarrier
+    WAIT_ON_TILE(slot)             // wait for mbarrier
+    MMA_ASYNC(slot, k == 0)        // tcgen05.mma sequence, accumulates to TMEM
+    WAIT_ON_MMA(slot)              // wait for MMA mbarrier
+}
+EPILOGUE: per-thread TMEM→GMEM stores
+```
+
+Single-stage SMEM ring buffer (NS=1). The kernel waits on each LOAD, runs
+MMA, waits on MMA, then loads next. Zero overlap.
+
+**Synchronization primitive: mbarrier.** Each ring-buffer slot has:
+- `tile_ready_mbar[s]` — fires when TMA bytes have landed
+- `mma_done_mbar[s]` — fires when tcgen05.mma sequence has retired
+
+These are reusable across iterations via the auto-reset phase-parity bit (see
+the [load-bench-report sidebar](./load_bench_report.md#sidebar-how-mbarrier-phase-parity-works)
+for how this works).
+
+---
+
+## b6_ms — Multi-stage TMA prefetch (1 MMA in flight)
+
+**Goal:** overlap *next-tile's load* with *current tile's MMA*.
+
+**Change:** the SMEM ring buffer grows to `NS` slots (autotuned 2–5). The
+main loop looks like:
+
+```cpp
+// Prologue: fill NS-1 loads in advance
+for (s = 0; s < NS - 1; s++)
+    LOAD_TILE(s, s * BLOCK_K);
+
+// Steady state: 1 MMA always in flight while next load fires
+for (k = 0; k < num_tiles - (NS - 1); k++) {
+    cur  = k % NS;
+    nxt  = (k + NS - 1) % NS;
+    WAIT_ON_TILE(cur);            // current tile ready
+    LOAD_TILE(nxt, (k+NS-1)*BLOCK_K);  // start next load early
+    MMA_ASYNC(cur, k == 0);
+    WAIT_ON_MMA(cur);
+}
+```
+
+At steady state: **NS-1 TMA loads in flight + 1 MMA in flight**. Latency
+hiding: while the MMA crunches `cur`, the GMEM controller is already
+fetching `cur+NS-1`.
+
+**This is the first big win** — going from "wait, load, wait, MMA" to "load
+while MMA runs" typically buys 15–20% TFLOPS.
+
+---
+
+## b7_msa — Two MMAs in flight (the WAIT_MMA(prev) pattern)
+
+**Goal:** overlap *MMA retirement* with *next MMA's issue* (and with the
+load).
+
+**The trick:** in b6, the `WAIT_ON_MMA(cur)` blocks immediately after issuing
+the current MMA. That kills MMA-side overlap — at any moment only one MMA is
+in the TC pipeline. b7 *waits for the PREVIOUS MMA* instead:
+
+```cpp
+for (k = 0; k < num_tiles - (NS - 1); k++) {
+    cur  = k % NS;
+    prev = (k - 1 + NS) % NS;     // last iter's MMA slot
+
+    WAIT_ON_TILE(cur);
+    MMA_ASYNC(cur, k == 0);       // issue current MMA — now 2 in flight: prev + cur
+    WAIT_ON_MMA(prev);            // drain prev → that slot is free
+    LOAD_TILE(prev, ...);         // reuse the just-drained slot
+}
+```
+
+At steady state: **NS-1 TMA loads + 2 MMAs in flight**. The 2-MMA depth lets
+the TC engine pipeline two operations: while `cur` is doing its MAC work,
+`prev` is in retirement / TMEM write-back.
+
+**Iter-0 boundary trick:** there's no "previous" MMA at k=0. We pre-arrive
+`mma_done_mbar[NS-1]` once at setup, so the first `WAIT_ON_MMA(prev=NS-1)`
+returns immediately without a branch. See the b7/b8 setup comment for the
+full hardware story (arrival counter, parity flip).
+
+**Performance:** ~870 TFLOPS at 8192³. ≈ gau-nernst v3.
+
+---
+
+## b8_wb — SMEM-staged coalesced write-back epilogue
+
+**Goal:** fix the *epilogue* memory access pattern.
+
+**Problem in b7's epilogue:** each lane wrote 16 B directly to its own GMEM
+row → 32 lanes of a warp hit 32 separate cache lines. Uncoalesced. The
+epilogue was a small but real chunk of total kernel time.
+
+**Solution:** stage the C tile into SMEM first (reusing the A/B ring-buffer
+region, which is dead after MMA drain), then have 128 threads cooperatively
+stream it to GMEM in coalesced 16-B chunks (32 lanes per warp → 1 cache line
+per warp).
+
+```
+phase 1:  TMEM → SMEM (per-lane reads from TMEM, write own row of SMEM)
+__syncthreads()
+phase 2:  SMEM → GMEM (flatten BM×BN, 128 threads each store 8-BF16 chunks)
+```
+
+SMEM layout: `C_sh[BM][BN + 8]` — the **+8 BF16 row pad** breaks the
+128-B-aligned row stride that would otherwise cause 32-way bank conflicts on
+the per-lane phase-1 writes.
+
+**Performance:** marginal direct impact on the headline number (~870
+TFLOPS), but the epilogue cost no longer scales adversely with BN, making
+this kernel the cleanest baseline for everything downstream.
+
+---
+
+## Anatomy of b8_wb — A guided re-read
+
+The file is ~485 lines. To re-read with maximum understanding, walk through
+in this order:
+
+### 1. PTX wrappers (lines ~40–130)
+
+Small inline helpers around each PTX instruction we use. The interesting ones:
+- `mbarrier_init`, `mbarrier_wait`, `mbarrier_arrive_expect_tx` — the
+  synchronization primitives
+- `tma_2d_load` — `cp.async.bulk.tensor.2d` with mbarrier complete_tx
+- `tcgen05_alloc`/`_mma`/`_commit`/`_dealloc`/`_ld_32x32b_x8`/`_wait_ld` —
+  the tensor-core engine PTX
+- `make_desc`, `make_idesc_bf16` — bit-packing for the MMA matrix and
+  instruction descriptors
+
+### 2. Kernel template signature (line ~160)
+
+```cpp
+template <int BLOCK_N, int BLOCK_K, int NUM_STAGES>
+__device__ __forceinline__ void b8_wb_impl(
+    const CUtensorMap* A_tmap,    // host-built TMA descriptor for A
+    const CUtensorMap* B_tmap,    // host-built TMA descriptor for B
+    __nv_bfloat16* C_ptr,
+    int M, int N, int K);
+```
+
+`BLOCK_M = 128` is fixed; `BLOCK_N, BLOCK_K, NUM_STAGES` are the autotune
+knobs. The kernel is *templated* per (BN, BK, NS) — the macro `MAKE_LAUNCHER`
+at the bottom instantiates one symbol per (BN, BK, NS) combination.
+
+### 3. SMEM layout (lines ~190–200)
+
+```cpp
+A[NS][BLOCK_K / 64][BLOCK_M][64]    // BF16, 128B-swizzled per (BM, 64) tile
+B[NS][BLOCK_K / 64][BLOCK_N][64]    // BF16, 128B-swizzled per (BN, 64) tile
+```
+
+Total: `NS × (BM + BN) × BK × 2` bytes. The ring buffer holds A and B
+side-by-side; each stage gets contiguous A slot then contiguous B slot.
+
+### 4. Setup block (lines ~200–230)
+
+The "one-time" section. Read this with the load-bench-report's mbarrier
+sidebar fresh:
+- `mbarrier_init` each tile_ready and mma_done barrier
+- Pre-arrive `mma_done_mbar[NS-1]` to handle the iter-0 boundary
+- `fence.mbarrier_init.release.cluster` to publish the init
+- `tcgen05_alloc` reserves TMEM rows
+- `__syncthreads()` so all warps see the init
+
+### 5. The four event macros (lines ~250–310)
+
+`LOAD_TILE / WAIT_ON_TILE / MMA_ASYNC / WAIT_ON_MMA` — each is one event in
+the dependency graph. The K-loop just sequences them.
+
+Worth tracing on paper for one iter:
+- What does `LOAD_TILE` actually emit? A TMA bulk per K-sub-tile + one
+  `arrive.expect_tx(CP_BYTES_PER_TILE)`.
+- What does `MMA_ASYNC` emit? A nest of `tcgen05.mma` calls (one per
+  MMA_K=16 wide K-subtile) + a `tcgen05.commit` that queues a deferred
+  arrival on `mma_done_mbar[slot]`.
+
+### 6. The K-loop (lines ~340–370)
+
+```cpp
+// Prologue: NS-1 TMA loads in flight
+for (s = 0; s < NS - 1; s++) LOAD_TILE(s, s * BLOCK_K);
+
+// Main loop: 2 MMAs + (NS-1) loads in flight at steady state
+for (k = 0; k < num_tiles - (NS - 1); k++) {
+    cur  = k % NS;
+    prev = (k - 1 + NS) % NS;
+    WAIT_ON_TILE(cur);
+    MMA_ASYNC(cur, k == 0);
+    WAIT_ON_MMA(prev);
+    LOAD_TILE(prev, (k + NS - 1) * BLOCK_K);
+}
+
+// Drain: last NS-1 tiles, no replacement loads
+for (d = NS - 2; d >= 0; d--) {
+    k = num_tiles - 1 - d;
+    cur = k % NS; prev = (k - 1 + NS) % NS;
+    WAIT_ON_TILE(cur);
+    MMA_ASYNC(cur, false);
+    WAIT_ON_MMA(prev);
+}
+WAIT_ON_MMA((num_tiles - 1) % NS);
+```
+
+This is the core. Stare at it until the dependency graph clicks.
+
+### 7. Epilogue (lines ~390–460)
+
+Two phases — TMEM→SMEM then SMEM→GMEM with the bank-conflict padding. The
+key trick is reusing the (now-dead) A/B SMEM region as the C staging area.
+
+---
+
+## Sidequests (b9_csa, b10_cl, b11_mc)
+
+Three experiments that didn't end up winning, but are recorded for the
+lessons they taught:
+
+- **b9_csa** — same kernel as b8, but `cp.async` + manual XOR swizzle
+  instead of TMA. Demonstrated:
+  - Manual SWIZZLE_128B with `phys_chunk = c ^ (r & 7)` works
+  - cp.async sync (`wait_group N`) is *simpler* than TMA's per-slot mbarriers
+  - But cp.async has ~3.95 TB/s ceiling vs TMA's ~6.6 TB/s at our tile size
+    — so ~10% perf regression
+  - See [load_bench_report.md](./load_bench_report.md) for the full microbench
+
+- **b10_cl** — `__cluster_dims__(2, 1, 1)` on b8 with no other changes.
+  Demonstrated cluster launches have ~0 overhead by themselves; any future
+  cluster-cooperation gain is cleanly attributable.
+
+- **b11_mc** — TMA multicast for B. Demonstrated:
+  - `fence.proxy.async.shared::cluster` is mandatory between multicast and
+    MMA (silent intermittent corruption at large grids without it)
+  - NS≥4 trips a per-cluster concurrent-multicast limit (NS≤3 only)
+  - Multicast *alone* (without `cta_group::2`) is a perf regression at large
+    sizes because the NS=3 cap costs more than the bandwidth wins
+
+---
+
+## What's next (v4–v7 territory)
+
+### Warp specialization (v4)
+
+Instead of one warp issuing both TMA and MMA, dedicate one warp to each:
+- **Warp 0**: TMA-issue loop. Owns `LOAD_TILE` and `WAIT_ON_MMA(prev)`
+  (drains the slot's MMA so it can reload).
+- **Warp 1**: MMA-issue loop. Owns `WAIT_ON_TILE` and `MMA_ASYNC` and
+  `WAIT_ON_MMA(prev)`.
+- **Warps 2+**: Epilogue.
+
+Why this helps: even though both TMA and MMA are issued by *one thread*, the
+*thread itself* still has to flip between the two roles each iteration —
+which costs instruction-fetch and branch cycles. With warp specialization,
+warp 0 stays in its TMA loop, warp 1 stays in its MMA loop; both proceed
+concurrently. Expected gain: ~15–20% (gau-nernst sees v3 939 → v4 1209 ≈
++29%).
+
+Pitfalls: the cross-warp synchronization (TMA warp must signal "tile ready"
+to MMA warp; MMA warp must signal "slot free" to TMA warp) uses the same
+mbarriers we already have — but the phase parity tracking gets more
+involved because each warp has its own view.
+
+### Dual-SM MMA (v5, `cta_group::2`)
+
+Two CTAs in a cluster jointly do one MMA. Each SM does half the MAC work in
+parallel. Pairs naturally with the TMA multicast in b11_mc — B is shared
+across the cluster (multicast), A is partitioned (each CTA loads its half).
+Expected gain: ~+10%.
+
+### Persistent grid (v6)
+
+Each CTA processes multiple output tiles instead of one — eliminates
+prologue/drain overhead between tiles and improves tail-wave utilization.
+Expected gain: ~+8%.
+
+### Tweaks (v7)
+
+`.L1::no_allocate` on the epilogue stores, register-pressure tuning,
+prefetch ordering — small things that compound. Expected gain: ~+3%.
+
+---
+
+## Numbers summary
+
+B200, BF16, square M=N=K, median TFLOPS:
+
+| Kernel  | 2048  | 4096  | 8192  | % of cuBLAS |
+|---------|-------|-------|-------|--------------|
+| b5_tma  | ~250  | ~530  | ~700  | ~40% |
+| b6_ms   | ~330  | ~640  | ~810  | ~47% |
+| b7_msa  | 373   | 711   | 869   | ~50% |
+| b8_wb   | 373   | 702   | 867   | ~50% |
+
+For reference, gau-nernst's v7 reaches ~1316 TFLOPS at 8192³, and cuBLAS BF16
+on B200 is in the ~1700–1800 TFLOPS range.
