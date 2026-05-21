@@ -11,7 +11,7 @@ import matplotlib.pyplot as plt
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _DATA = os.path.join(_HERE, "_load_pipe_data.json")
-_OUT  = os.path.join(os.path.dirname(_HERE), "mymatmul", "gpu", "blackwell",
+_OUT  = os.path.join(os.path.dirname(_HERE), "notes-blackwell",
                      "load_bench_throughput.png")
 
 with open(_DATA) as f:
