@@ -110,17 +110,33 @@ store → acc → consume read → SMEM write → cp.async/TMA → HBM read
 The compiler must preserve every link. Output size is tiny (`NUM_CTAS ×
 THREADS × 4 bytes` = 66 KB) so its cost is negligible.
 
-### Working-set sizing
+### Working-set sizing — and what it models
 
 Each CTA reads its own disjoint slice of GMEM (no overlap between CTAs). The
 total working set per launch is sized to **exceed L2 cache** (~60 MB on B200)
 so every iteration actually pulls from HBM rather than hitting L2:
 
 - 1 wave = 132 CTAs (one per SM)
-- Final design: 2 MB per CTA × 132 CTAs = **264 MB per launch** (≫ L2)
+- 2 MB per CTA × 132 CTAs = **264 MB per launch** (≫ L2)
 
-We measured both 1 MB and 2 MB per CTA; the 2 MB version dilutes
-prologue/drain overhead and is the final reported number.
+**The per-CTA byte count directly models a matmul row/column strip.** In our
+matmul kernels, every CTA streams one `BM × K` strip of A (and one `K × BN`
+strip of B) over the lifetime of its K-loop. With our typical autotuned
+config — `BM = 128`, `BK = 64`, `K = 4096`, BF16 — the math works out to:
+
+| Quantity              | Formula              | Value     |
+|-----------------------|----------------------|-----------|
+| CHUNK_BYTES (one tile)| `BM · BK · 2`        | **16 KB** |
+| TOTAL_BYTES_PER_CTA   | `BM · K · 2`         | **1 MB**  |
+| `n_chunks`            | `K / BK`             | 64        |
+
+So `1 MB per CTA × CHUNK = 16 KB` in this benchmark *is* one matmul
+iteration's A-side load profile. The 2 MB variant simulates `K = 8192` (or
+`BM = 256, K = 4096`).
+
+We report both. The 2 MB run dilutes prologue/drain overhead more, so its
+numbers are closer to steady-state peak; the 1 MB run is the more direct
+matmul analogue.
 
 ---
 
@@ -144,12 +160,19 @@ ms = cuEventElapsedTime(start, end)
 gbps = NUM_CTAS * TOTAL_BYTES_PER_CTA * 20 / (ms / 1000) / 1e9
 ```
 
-**Important:** `elapsed_ms` covers *everything* the kernel does — async load
-issue, mbarrier waits, the consume reads from SMEM, `__syncthreads`, the
-writeback. So this is the *effective* bandwidth seen from the kernel's
-perspective, not pure DRAM bandwidth. That's why even the best number
-(6715 GB/s) sits below B200's HBM3e theoretical peak (8000 GB/s) — real
-kernels never get the entire wall-clock at peak DRAM.
+**Note on the formula:** we do not divide by `ITERS`. Instead we *multiply
+the numerator* by `ITERS` (total bytes read across all 20 launches) and use
+the *total elapsed time* in the denominator. The ratio is exactly the same
+as `bytes_per_iter / avg_iter_time` — just rearranged to avoid the
+intermediate division. The 5 warmup launches happen *before* `cuEventRecord(start)`,
+so they don't count.
+
+**What's in `elapsed_ms`:** *everything* the kernel does — async load issue,
+mbarrier waits, the consume reads from SMEM, `__syncthreads`, the writeback.
+So this is the *effective* bandwidth seen from the kernel's perspective, not
+pure DRAM bandwidth. That's why even the best number (6715 GB/s) sits below
+B200's HBM3e theoretical peak (8000 GB/s) — real kernels never get the
+entire wall-clock at peak DRAM.
 
 That said, SMEM read bandwidth is far above HBM read bandwidth on B200, so
 the load side dominates the wall-clock time. The consume step's cost is
@@ -159,9 +182,22 @@ small relative to the HBM read.
 
 ## 3. Results
 
-**Setup:** B200, 132 CTAs, 2 MB per CTA, 264 MB per launch, 20 iters.
+B200, 132 CTAs, 20 timed launches, 5 warmup. Bold = winner per (CHUNK, NS).
 
-### Effective bandwidth (GB/s)
+### 3a. 1 MB per CTA — direct matmul analogue (132 MB / launch)
+
+This is what each CTA loads from A in a typical matmul iteration
+(BM=128, BK=64, K=4096, BF16). CHUNK=16K matches our matmul sub-tile size.
+
+| CHUNK | NS=2 TMA / cpa | NS=4 TMA / cpa | NS=8 TMA / cpa |
+|-------|----------------|----------------|----------------|
+| 2 KB  |  972 / **1977**| 1643 / **3206**| 2175 / **3738**|
+| 4 KB  | 1729 / **2806**| 2807 / **3738**| **3738** / 3738|
+| 8 KB  | 2695 / **3542**| **4229** / 3739| **5332** / 3737|
+| 16 KB | **4190** / 3738| **5595** / 3738| **5620** / 3738|
+| 32 KB | **5505** / 3738| **6099** / 3657|     —          |
+
+### 3b. 2 MB per CTA — dilutes prologue/drain overhead (264 MB / launch)
 
 | CHUNK | NS=2 TMA / cpa | NS=4 TMA / cpa | NS=8 TMA / cpa |
 |-------|----------------|----------------|----------------|
@@ -171,15 +207,25 @@ small relative to the HBM read.
 | 16 KB | **4494** / 3966| **6322** / 3961| **6474** / 3915|
 | 32 KB | **6122** / 3853| **6715** / 3853|     —          |
 
-Bold = winner for that (CHUNK, NS) cell.
+### 3c. What 1MB → 2MB tells us
+
+Doubling per-CTA work boosts numbers by 6–13%, with the biggest gains on
+**large-chunk TMA** configs (TMA-32K-NS=4: 6099 → 6715, +10%). The mechanism
+is amortization: prologue + drain are fixed `NS`-load overheads; doubling the
+steady-state phase halves their relative cost. cp.async gains less (+6%)
+because its ceiling is set by per-thread LSU issue rate, not by prologue
+overhead — extending steady state doesn't help when you're issue-bound
+throughout.
 
 ### Key observations
 
-1. **cp.async plateaus at ~3.95 TB/s** regardless of chunk size or pipeline
+(Numbers below are from the 1 MB run — the direct matmul analogue.)
+
+1. **cp.async plateaus at ~3.74 TB/s** regardless of chunk size or pipeline
    depth. Once the LSU issue queue is saturated, deeper pipelines or larger
    chunks don't help — you're issue-bound, not bandwidth-bound.
 
-2. **TMA scales nearly linearly with chunk size**: 0.98 → 6.12 TB/s
+2. **TMA scales nearly linearly with chunk size**: 0.97 → 5.51 TB/s
    (NS=2). The single DMA descriptor sidesteps per-issue overhead; doubling
    the chunk roughly doubles the bandwidth per descriptor.
 
@@ -187,13 +233,13 @@ Bold = winner for that (CHUNK, NS) cell.
    overhead beats TMA's descriptor cost); above, TMA dominates by an
    increasing margin.
 
-4. **Best result: 6715 GB/s** (TMA / 32 KB / NS=4) — ~84% of B200's HBM3e
-   theoretical peak.
+4. **Best result: 6099 GB/s** (1 MB / TMA / 32 KB / NS=4), or 6715 GB/s on
+   the 2 MB run — ~76–84% of B200's HBM3e theoretical peak.
 
 5. **Deeper pipelines mostly help at small chunks**: at CHUNK=2K, going from
-   NS=2 to NS=8 doubles TMA bandwidth. At CHUNK=32K, NS=2 vs NS=4 is only
-   a 10% gain — the chunk is already large enough that prologue/drain
-   overhead is a small fraction of total time.
+   NS=2 to NS=8 more than doubles TMA bandwidth. At CHUNK=32K, NS=2 vs NS=4
+   is only a 10% gain — the chunk is already large enough that
+   prologue/drain overhead is a small fraction of total time.
 
 ---
 
