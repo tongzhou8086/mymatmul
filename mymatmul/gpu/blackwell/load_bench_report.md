@@ -80,6 +80,56 @@ For a 16 KB chunk on a 128-thread CTA:
 - cp.async issues **8 instructions per thread × 128 threads = 1024
   instructions** per CTA per LOAD.
 
+### Sidebar: how mbarrier phase parity works (and why TMA's loop is unified)
+
+TMA's sync primitive is the mbarrier — a 64-bit shared-memory object that
+the hardware manages. Each slot has its own mbarrier, and we *reuse* the
+same mbarrier across many K-iterations. The mechanism that makes reuse
+cheap is **phase parity**.
+
+Conceptually the mbarrier packs three fields into 8 bytes:
+
+```
+struct mbarrier {
+    uint  arrival_count;      // counts down as threads arrive
+    uint  tx_count;           // counts down as async-tx bytes land
+    bit   parity;             // hardware-managed flip-flop
+};
+```
+
+When BOTH counters hit zero, the hardware **atomically**:
+
+1. Flips `parity` (the bit inside the mbarrier).
+2. Resets `arrival_count` back to the value passed at `mbarrier_init`.
+3. Resets `tx_count` to 0, ready for the next `expect_tx` call.
+
+All three happen in one cycle. That's the "auto-reset" — no software
+intervention needed to recycle a slot's mbarrier between loads.
+
+**The `uint32_t phase[NS]` array in the kernel is NOT the mbarrier's
+parity.** It's a per-thread *mirror* of what we expect that parity to be
+next, used purely as the argument to `mbarrier.try_wait.parity`:
+
+```
+hardware side (inside mbar[slot]):  parity = 0 → 1 → 0 → 1 → ...
+our software mirror (phase[slot]):  0       → 1 → 0 → 1 → ...
+```
+
+The two stay in sync because we flip our mirror right after each wait
+returns — at which point the hardware has just flipped its own parity.
+
+If PTX had a `try_wait.next_phase` form that figured this out
+automatically, we wouldn't need the mirror at all.
+
+**Why this enables the unified loop:** because each slot has its own
+mbarrier with its own auto-resetting parity bit, WAIT on slot S is
+*completely independent* of WAIT on slot S'. Drain just means "no new
+LOAD after this WAIT" — the slot's mbarrier state machine works the same
+way regardless. That's why the TMA kernel folds steady + drain into one
+loop gated by `if (next < n_chunks)`, while the cp.async kernel needs
+two distinct loops (the global FIFO `wait_group` argument has to
+staircase during drain).
+
 ### CHUNK_BYTES and NS
 
 The two main knobs:
