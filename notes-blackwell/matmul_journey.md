@@ -15,11 +15,17 @@ our progression mirrors his v0 through v3. Performance side-by-side:
 | **b5_tma** | **v2a/b** | TMA + 128B-swizzled SMEM                  | 757          |
 | b6_ms      | (part of v3) | + multi-stage TMA prefetch (1 MMA flight) | 978       |
 | **b7_msa** | **v3**    | + 2 MMAs in flight (`WAIT_MMA(prev)`)     | 1092         |
-| b8_wb      | (v3 epilogue) | + SMEM-staged coalesced write-back    | 1087         |
-| **b12_ws** | **v4**    | + warp specialization (TMA / MMA warps)   | **1153**     |
+| b8_wb      | (v3 epilogue) | + SMEM-staged coalesced write-back    | 1087 (~wash) |
+| **b12_ws** | **v4**    | + warp specialization (TMA / MMA warps)   | **1148**     |
+| b13_ws7    | —         | b12 minus the SMEM-staged epilogue        | 1154 (~wash) |
 
 Past b12 there's a clear path to v5 (dual-SM, ~+10%), v6 (persistent grid,
 ~+8%), v7 (tweaks ~+3%). Those are sketched at the end as "what's next."
+
+The wider 1024-step sweep (see "Numbers summary" at the bottom) shows
+**b12_ws is the genuine step forward** with a consistent +6-8% over b8 across
+all sizes, while **b13_ws7 is within noise of b12** — keeping or dropping the
+SMEM-staged epilogue doesn't matter much at our problem sizes.
 
 Numbers above are from `bench.py` with the per-launch overhead (B-transpose,
 descriptor build) cached out — they reflect kernel-only time. cuBLAS BF16
@@ -423,21 +429,53 @@ prefetch ordering — small things that compound. Expected gain: ~+3%.
 ## Numbers summary
 
 B200, BF16, square M=N=K, median TFLOPS via `bench.py` with B-transpose +
-TMA descriptors cached out of the timed window (so these are kernel-only):
+TMA descriptors cached out of the timed window (so these are kernel-only).
 
-| Kernel  | 2048  | 4096  | 8192  | % of cuBLAS |
-|---------|-------|-------|-------|-------------|
-| b5_tma  |  508  |  671  |  757  | ~44% |
-| b6_ms   |  622  |  918  |  978  | ~57% |
-| b7_msa  |  728  | 1057  | 1092  | ~64% |
-| b8_wb   |  673  | 1040  | 1087  | ~63% |
-| b12_ws  |  729  | 1128  | 1153  | ~67% |
+### Wide sweep (1024-step)
+
+| Kernel   | 2048 | 3072 | 4096 | 5120 | 6144 | 7168 | 8192 |
+|----------|------|------|------|------|------|------|------|
+| b8_wb    |  672 |  995 | 1040 | 1044 | 1081 | 1069 | 1088 |
+| b12_ws   |  729 | 1070 | 1127 | 1124 | 1153 | 1140 | 1148 |
+| b13_ws7  |  731 | 1069 | 1146 | 1097 | 1141 | 1126 | 1154 |
 
 For reference, gau-nernst's v7 reaches ~1316 TFLOPS at 8192³, and cuBLAS BF16
-on B200 is in the ~1700–1800 TFLOPS range.
+on B200 is in the ~1700–1800 TFLOPS range — so b12/b13 are at ~67% of cuBLAS.
 
-Note: b8_wb is ~0.5% slower than b7_msa at 8192 despite the "better"
-SMEM-staged epilogue.  At large M the epilogue is a tiny fraction of total
-time, so the extra `__syncthreads` + SMEM-staging cost slightly outweighs
-its coalescing benefit.  At smaller M (e.g. 2048: b7 728, b8 673) the
-regression is more visible because the epilogue is a larger relative slice.
+### Observations from the wider sweep
+
+**1. Warp specialization is a real win.**  b12_ws vs b8_wb shows a consistent
+**+6–8% across all sizes** (not just at large M).  This is the genuine step
+forward from the v4 technique.
+
+**2. b13_ws7 (no SMEM-staged epilogue) is a wash, not a win.**  My initial
+3-point conclusion that "b13 beats b12" was premature.  With 7 sizes:
+
+- b13 wins at 4096 (+1.7%), 8192 (+0.5%)
+- b13 loses at 5120 (-2.4%), 6144 (-1.0%), 7168 (-1.3%)
+
+These deltas are within run-to-run noise (~1-2%).  The SMEM-staging trade-off
+(extra `__syncthreads` + TMEM→SMEM hop vs. write-coalescing) breaks roughly
+even at our problem sizes.  b13 is kept as a documented experiment but is
+not a clear improvement.
+
+**3. Wave quantization dips are visible.**  Look at 5120 (b12: 1124) vs
+6144 (b12: 1153) and 7168 (b12: 1140).  The grid at 5120 = (40, 20) = 800
+CTAs over B200's 132 SMs = 6.06 waves — the **tail wave has only 8 CTAs**,
+6% SM utilization in that tail.  At 6144: 1152 CTAs / 132 = 8.73 waves with
+a 96-CTA tail (73% util), so it runs cleaner.  Same kernel, ±3% perf just
+from grid arithmetic.  This is what **persistent grid scheduling** (gau-nernst
+v6) fixes — instead of one tile per CTA, each CTA loops over multiple tiles,
+balancing the work so all SMs stay busy until the very end.
+
+Wave-utilization quick reference for the sweep:
+
+| Size | (grid_m, grid_n) | total CTAs | waves | tail util |
+|------|------------------|------------|-------|-----------|
+| 2048 | (16, 8)          |  128       | 0.97  | 97% (1 wave) |
+| 3072 | (24, 12)         |  288       | 2.18  | 18%  |
+| 4096 | (32, 16)         |  512       | 3.88  | 88%  |
+| 5120 | (40, 20)         |  800       | 6.06  |  6% ← worst |
+| 6144 | (48, 24)         | 1152       | 8.73  | 73%  |
+| 7168 | (56, 28)         | 1568       | 11.88 | 88%  |
+| 8192 | (64, 32)         | 2048       | 15.52 | 52%  |
