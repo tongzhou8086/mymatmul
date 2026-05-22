@@ -18,6 +18,7 @@ our progression mirrors his v0 through v3. Performance side-by-side:
 | b8_wb      | (v3 epilogue) | + SMEM-staged coalesced write-back    | 1087 (~wash) |
 | **b12_ws** | **v4**    | + warp specialization (TMA / MMA warps)   | **1148**     |
 | b13_ws7    | —         | b12 minus the SMEM-staged epilogue        | 1154 (~wash) |
+| **b17_hoist** | —      | + MMA descriptors hoisted above WAIT      | **1156**     |
 
 Past b12 there's a clear path to v5 (dual-SM, ~+10%), v6 (persistent grid,
 ~+8%), v7 (tweaks ~+3%). Those are sketched at the end as "what's next."
@@ -398,6 +399,77 @@ The pipeline depth and tile size matter more than the occupancy.
 
 ---
 
+## b17_hoist — Descriptors above the WAIT (a code-discipline win)
+
+**Goal:** minimize the number of instructions on the critical path
+between `mbarrier_wait` returning and the first `tcgen05.mma` firing,
+to reduce TC-engine idle gaps.
+
+**Observation from PTX dump of b12_ws:**
+
+```
+WAIT_succeeds
+xor + st.local.b32             # phase flip + spill
+tcgen05.fence::after_thread_sync
+[~13 inst of slot-base + descriptor encoding]
+setp + tcgen05.mma             # finally the MMA fires
+```
+
+There are ~19 instructions between WAIT and first MMA.  The descriptor
+encoding (slot base, shr/and/or to pack address into the matrix
+descriptor format) only depends on `slot = k % NS`, **not** on the tile
+data — so it can be computed any time before MMA issue.  The compiler
+doesn't hoist it across the inline-asm `mbarrier.try_wait.parity`
+boundary, so we have to do it by hand.
+
+**Change**: precompute all four (A, B) descriptors in a register array
+before WAIT.  Post-WAIT path becomes:
+
+```
+WAIT_succeeds
+xor + st.local.b32
+tcgen05.fence
+setp + tcgen05.mma             # ~5 inst total
+```
+
+**Result (3-run means):**
+
+| Size | b12_ws | b17_hoist | Δ |
+|------|--------|-----------|---|
+| 2048 |  728   |   730     | +0.3% |
+| 3072 | 1070   |  1108     | **+3.6%** ← strongest signal |
+| 4096 | 1126   |  1128     | +0.2% |
+| 5120 | 1119   |  1125     | +0.6% |
+| 6144 | 1155   |  1162     | +0.6% |
+| 7168 | 1139   |  1147     | +0.7% |
+| 8192 | 1150   |  1156     | +0.4% |
+
+The gain is small but **consistent** — b17 ≥ b12 in every run at every
+size.  At 3072 the win is large (and exactly reproducible — three runs
+of 1108.2 vs three runs of 1069.6).  This shape's wave pattern (2.18
+waves over 132 SMs) puts more iters in a regime where the TC pipeline
+genuinely had drained when the WAIT returns, making the post-WAIT
+latency directly impact wall-clock.
+
+**Failed companion experiment (b18_tmhoist):**
+
+Tried the same hoist on the TMA warp's `WAIT → LOAD_TILE` path.  No
+measurable improvement, and one size (4096) slightly regressed.
+
+Why the asymmetry: the cost model.
+
+| Path | Issue cost | Downstream | "Starvable"? |
+|------|-----------|------------|--------------|
+| MMA warp's WAIT → tcgen05.mma  | ~1 cycle | TC engine retires in ~30 ns | YES — fast consumer drains its queue |
+| TMA warp's WAIT → cp.async.bulk | ~6-10 cycles | TMA DMA takes µs | NO — slow consumer never drains |
+
+Lesson: **hoist matters when the downstream consumer is fast enough to
+starve on a few cycles of pre-issue prep**.  TC qualifies; TMA-DMA does
+not.  Generalizing "always hoist" is the wrong heuristic — apply it
+where the cost model says it'll pay off.
+
+---
+
 ## Sidequests (b9_csa, b10_cl, b11_mc, b14_smr)
 
 Three experiments that didn't end up winning, but are recorded for the
@@ -480,16 +552,17 @@ prefetch ordering — small things that compound. Expected gain: ~+3%.
 B200, BF16, square M=N=K, median TFLOPS via `bench.py` with B-transpose +
 TMA descriptors cached out of the timed window (so these are kernel-only).
 
-### Wide sweep (1024-step)
+### Wide sweep (1024-step, 3-run means)
 
-| Kernel   | 2048 | 3072 | 4096 | 5120 | 6144 | 7168 | 8192 |
-|----------|------|------|------|------|------|------|------|
-| b8_wb    |  672 |  995 | 1040 | 1044 | 1081 | 1069 | 1088 |
-| b12_ws   |  729 | 1070 | 1127 | 1124 | 1153 | 1140 | 1148 |
-| b13_ws7  |  731 | 1069 | 1146 | 1097 | 1141 | 1126 | 1154 |
+| Kernel    | 2048 | 3072 | 4096 | 5120 | 6144 | 7168 | 8192 |
+|-----------|------|------|------|------|------|------|------|
+| b8_wb     |  672 |  995 | 1040 | 1044 | 1081 | 1069 | 1088 |
+| b12_ws    |  729 | 1070 | 1127 | 1119 | 1155 | 1139 | 1150 |
+| b13_ws7   |  731 | 1069 | 1146 | 1097 | 1141 | 1126 | 1154 |
+| b17_hoist |  730 | 1108 | 1140 | 1125 | 1164 | 1149 | 1156 |
 
 For reference, gau-nernst's v7 reaches ~1316 TFLOPS at 8192³, and cuBLAS BF16
-on B200 is in the ~1700–1800 TFLOPS range — so b12/b13 are at ~67% of cuBLAS.
+on B200 is in the ~1700–1800 TFLOPS range — so we're at ~67% of cuBLAS.
 
 ### Observations from the wider sweep
 
