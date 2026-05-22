@@ -444,7 +444,9 @@ def triton_bf16_blackwell_pytorch(A, B):
     pay the O(N*K) copy.  Matches the same fairness convention used by our
     b5..b17 launchers.
     """
-    key = B.data_ptr()
+    # Include shape in the key — torch's caching allocator may reuse the
+    # same data_ptr for differently-shaped tensors across bench runs.
+    key = (B.data_ptr(), B.shape[0], B.shape[1])
     B_t = _bt_cache.get(key)
     if B_t is None:
         B_t = B.t().contiguous()
