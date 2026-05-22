@@ -562,6 +562,101 @@ upward for both — the K-major layout doesn't shift the optimum.
 
 ---
 
+## b22_p — Persistent grid, step A (stepping stone, ±1-2%)
+
+**Goal:** First step of the "close the gap to Triton" direction.  Diffing
+Triton's PTX showed it allocates 512 cols of TMEM (vs our 256) — not for
+a bigger tile, but for **accumulator double-buffering** across consecutive
+output tiles in a *persistent* grid (each CTA processes many tiles in a
+loop, alternating TMEM halves so tile k's drain overlaps tile k+1's MMA).
+
+This variant is **step A**: convert the grid to persistent shape, but
+*without* the 2× TMEM ping-pong.  The point is to land the loop structure
+cleanly so step B (`b22_pe`) can drop the overlap on top.
+
+### Structural changes vs b20_bkn
+
+- **Grid**: `(min(num_tiles, NUM_SMS),)` instead of `(num_tiles,)`.
+- **Outer loop**: `for (pid = start_pid; pid < num_tiles; pid += num_sms)`
+  wraps the entire b20 inner pipeline (TMA prologue + main K-loop, MMA
+  K-loop, all_mmas_done converge, TMEM→SMEM→GMEM epilogue).
+- **TMEM lifecycle**: `tcgen05_alloc` moved before the outer loop,
+  `tcgen05_dealloc` after — TMEM is a CTA-level resource and persists.
+- **mbarrier lifecycle**: stays *inside* the outer loop and re-inits every
+  tile.  The TMA warp's main-loop arrival counts on `mma_done_mbar[s]`
+  are asymmetric across slots (e.g., for K=4096, NS=4: slot 3 gets 16
+  TMA waits while slots 0/1/2 get 15 each), so software phase trackers
+  drift across tile boundaries without a reset.
+
+Everything else inside the loop body is **byte-identical to b20_bkn**.
+
+### Per-CTA tile counts at our autotune sizes (B200, 148 SMs)
+
+| Size | total tiles | tiles/CTA | wave tail (b20) |
+|-----:|------------:|----------:|----------------:|
+| 2048 | 128         | 0 or 1    | 1 wave (no tail) |
+| 3072 | 288         | 1 or 2    | 94% tail |
+| 4096 | 512         | 3 or 4    | 46% tail ← worst |
+| 5120 | 800         | 5 or 6    | 41% tail ← worst |
+| 6144 | 1152        | 7 or 8    | 78% tail |
+| 7168 | 1568        | 10 or 11  | 59% tail |
+| 8192 | 2048        | 13 or 14  | 84% tail |
+
+### Results (bench.py, sustained, autotuned both)
+
+| Size | b20_bkn | b22_p  | Δ      |
+|-----:|--------:|-------:|-------:|
+| 2048 |   728.5 |  728.5 |   0.0% |
+| 3072 |  1108.9 | **1132.8** | **+2.2%** |
+| 4096 |  1145.9 | **1165.8** | **+1.7%** |
+| 5120 |  1144.6 | **1160.6** | **+1.4%** |
+| 6144 |  1185.5 |  1176.7 |  −0.7% |
+| 7168 |  1169.6 |  1152.8 |  −1.4% |
+| 8192 |  1177.6 |  1162.1 |  −1.3% |
+
+**The pattern matches the theory exactly.**  Persistent wins where the
+non-persistent grid had a bad tail wave (3072 / 4096 / 5120) — the CTAs
+keep working uniformly to the end instead of leaving most SMs idle in a
+short tail.  Persistent loses at the sizes where the tail wave was
+already mostly full (6144 / 7168 / 8192) — the per-tile overhead
+(mbarrier re-init + two `__syncthreads`) costs more than the tail-fix
+saves when each CTA does 10+ tiles.
+
+The autotuner picks `(BN=256, BK=64, NS=4)` for both kernels at every
+size, confirming the comparison is apples-to-apples.
+
+### What's left for step B (`b22_pe`)
+
+The per-tile overhead dominates at large sizes because **the drain
+still serializes against the next tile's MMA**: tile k's TMEM→SMEM→GMEM
+drain must finish before tile k+1's first MMA can start, since both
+target the same 256-col TMEM region.
+
+Step B doubles the TMEM allocation to 512 cols and flips which half the
+MMA writes to per tile.  Then tile k+1's MMA can fire into cols
+[256, 512) *while* tile k's drain is still reading from cols [0, 256) —
+they touch disjoint hardware (`tcgen05.mma` writes TMEM via the TC
+pipeline; `tcgen05.ld` reads via the TMEM-load engine; SMEM C-staging
+and GMEM-write port are also disjoint).  That's where the ~150 TFLOPS
+gap to Triton actually lives.
+
+Step C (cleanup) would balance the TMA arrival counts so mbarrier_init
+can move out of the per-tile body, removing the last bit of per-tile
+overhead.  Likely combined with step B since step B restructures the
+loop anyway.
+
+### Lesson
+
+Persistent grid on its own (without the cross-tile overlap it enables)
+is **a wash** — the tail-wave fix and per-tile overhead approximately
+cancel.  The variant is only worth keeping as a stepping stone toward
+step B.  Re-confirms the journey-doc observation about gau-nernst v6:
+"persistent grid is only a win if you also persistent-schedule the
+work" — naive persistent rotates which SMs are idle but doesn't reduce
+idle time.
+
+---
+
 ## Sidequests (b9_csa, b10_cl, b11_mc, b14_smr)
 
 Three experiments that didn't end up winning, but are recorded for the
