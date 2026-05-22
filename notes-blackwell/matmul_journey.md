@@ -468,6 +468,30 @@ starve on a few cycles of pre-issue prep**.  TC qualifies; TMA-DMA does
 not.  Generalizing "always hoist" is the wrong heuristic — apply it
 where the cost model says it'll pay off.
 
+### Second sub-experiment: move the phase flip AFTER commit
+
+Once descriptors were hoisted (b17), the remaining instructions in the
+post-WAIT path were `xor + st.local.b32` (phase mirror flip) + fence +
+MMA.  The phase flip is software-only state — it's only needed before
+the NEXT wait on this slot (NS iterations later), so it could in
+principle be moved to after `tcgen05.commit`, shrinking the post-WAIT
+path to `fence + MMA`.
+
+Tested as `b19_pflip`.  PTX confirmed the post-WAIT path shrank from
+~5 inst (b17) to ~3 inst.  **But the bench result was within noise** —
+b19 ≈ b17 across all sizes (3-run means: ±0.4%).
+
+The reason: those 2 saved instructions (`xor + st.local.b32`) have no
+data dependency on the fence or the MMA, so the hardware's
+instruction-level parallelism was *already* overlapping them with the
+fence/MMA issue.  The PTX listed them sequentially but the
+ld/st-unit and the TC-issue path are separate; the scheduler can
+dispatch them in parallel.
+
+Lesson: **post-PTX-order ≠ post-execution-order.**  Saving instructions
+that the hardware was already overlapping for free yields no
+wall-clock win.  Removed `b19_pflip` since it added no value over b17.
+
 ---
 
 ## Sidequests (b9_csa, b10_cl, b11_mc, b14_smr)
