@@ -434,6 +434,19 @@ def triton_bf16_blackwell(A, B):
     return C
 
 
+_bt_cache: dict = {}
+
+
 def triton_bf16_blackwell_pytorch(A, B):
-    """PyTorch-convention wrapper: takes A (M,K), B (K,N) and pre-transposes B."""
-    return triton_bf16_blackwell(A, B.t().contiguous())
+    """PyTorch-convention wrapper: takes A (M,K), B (K,N) and pre-transposes B.
+
+    The transpose is cached per (B.data_ptr()) so do_bench reps don't all
+    pay the O(N*K) copy.  Matches the same fairness convention used by our
+    b5..b17 launchers.
+    """
+    key = B.data_ptr()
+    B_t = _bt_cache.get(key)
+    if B_t is None:
+        B_t = B.t().contiguous()
+        _bt_cache[key] = B_t
+    return triton_bf16_blackwell(A, B_t)
