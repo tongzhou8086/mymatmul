@@ -494,6 +494,74 @@ wall-clock win.  Removed `b19_pflip` since it added no value over b17.
 
 ---
 
+## b20_bkn — Row-major B (skip the pre-transpose)
+
+**Goal:** consume B in its natural PyTorch layout `(K, N)` row-major,
+without the per-call `B.t().contiguous()` that b5..b17 all need.  This
+gives a strictly faster wrapper at small sizes (where the transpose is a
+visible fraction of the latency) and matches what Triton's
+`triton_blackwell_kn` kernel does internally.
+
+**Why it isn't trivial:** the tcgen05 MMA needs B in K-major SMEM
+layout (K contiguous, N strided) rather than the MN-major layout we'd
+been using.  Switching layouts requires both a different *matrix*
+descriptor encoding **and** a different *instruction* descriptor — and
+the latter is undocumented.
+
+### What changes vs. b17_hoist
+
+| Aspect | b17_hoist (NK-major, transposed B) | b20_bkn (KN-major, row-major B) |
+|--------|------------------------------------|---------------------------------|
+| Global B layout the user passes in | `(N, K)` — requires `B.t().contiguous()` | `(K, N)` — PyTorch native, no transpose |
+| TMA descriptor (B) | `build_tma_2d(B_t, N, K, BN, 64)` | `build_tma_2d(B, K, N, BK, 64)` |
+| TMA load coords | `(off_n, k0 + _k*64)` | `(off_n + _n*64, k0)` |
+| TMA box | `(BN, 64)` — N outer, K inner | `(BK, 64)` — K outer, N inner |
+| Sub-tiles per slot | `BK/64` along K | `BN/64` along N |
+| MMA matrix descriptor (B) | `make_desc(addr)` — LBO field = 0 | `make_desc_K_major(addr, BK*128)` — LBO = BK·128 |
+| MMA instruction descriptor (idesc) | `0x0840_0490` | `0x0840_8090` (**bit 16 set**) |
+| MMA descriptor base advance (per K MMA) | `+_k1·BN·128 + _k2·32` | `+(_kk·16)·128` |
+| Wrapper per-call overhead | one `B.t().contiguous()` (kernel call + alloc) | none |
+
+The matrix descriptor's bits 46 ("layout") and 61–62 (swizzle mode 2 =
+SWIZZLE_128B) **stay the same** in both modes — the actual K-major
+selector is bit 16 of the *instruction* descriptor.  Missing that bit
+makes the MMA still read SMEM as MN-major, walking past the slot's
+allocation → runtime `illegal memory access`.  Discovered by diffing
+Triton-generated PTX for `block_shape=[BK, BN]` vs `block_shape=[BN, BK]`:
+
+```
+b17 idesc:    0x0840_0490   bits {4, 7, 10, 22, 27}
+Triton idesc: 0x0840_8090   bits {4, 7, 10, 16, 22, 27}   ← bit 16 = K-major B
+```
+
+The two matrix-descriptor constants (`4611756662049472512` for A and
+`4611756662083026944` for B in K-major) match Triton byte-for-byte after
+this fix.
+
+### Results (median TFLOPS, B200, autotuned per size)
+
+|  Size  | b17_hoist | b20_bkn |    Δ    |
+|-------:|----------:|--------:|--------:|
+|   128  |    0.5    |   0.5   |     ≈   |
+|   256  |    3.7    |   3.7   |     ≈   |
+|   512  |    29.0   |   28.9  |     ≈   |
+|  1024  |   190.7   |  191.2  |  +0.3%  |
+|  2048  |   728.5   |  730.4  |  +0.3%  |
+|  4096  |  1145.3   | 1147.2  |  +0.2%  |
+|  8192  |  1159.6   | 1177.2  |  +1.5%  |
+
+At the kernel level the two are within noise — they do the same number
+of MMAs against the same SMEM bytes; only the SMEM access *order*
+differs.  The slight 8192 edge for b20 is reproducible across runs but
+the per-call wrapper saving (no `B.t().contiguous()`) is the bigger
+practical win, especially at small sizes where the transpose was
+visible in our earlier `triton_blackwell` debugging.
+
+The autotuner picks the same `(BN, BK, NS) = (256, 64, 4)` from 2048
+upward for both — the K-major layout doesn't shift the optimum.
+
+---
+
 ## Sidequests (b9_csa, b10_cl, b11_mc, b14_smr)
 
 Three experiments that didn't end up winning, but are recorded for the
@@ -578,15 +646,71 @@ TMA descriptors cached out of the timed window (so these are kernel-only).
 
 ### Wide sweep (1024-step, 3-run means)
 
-| Kernel    | 2048 | 3072 | 4096 | 5120 | 6144 | 7168 | 8192 |
-|-----------|------|------|------|------|------|------|------|
-| b8_wb     |  672 |  995 | 1040 | 1044 | 1081 | 1069 | 1088 |
-| b12_ws    |  729 | 1070 | 1127 | 1119 | 1155 | 1139 | 1150 |
-| b13_ws7   |  731 | 1069 | 1146 | 1097 | 1141 | 1126 | 1154 |
-| b17_hoist |  730 | 1108 | 1140 | 1125 | 1164 | 1149 | 1156 |
+| Kernel              | 2048 | 3072 | 4096 | 5120 | 6144 | 7168 | 8192 |
+|---------------------|------|------|------|------|------|------|------|
+| b8_wb               |  672 |  995 | 1040 | 1044 | 1081 | 1069 | 1088 |
+| b12_ws              |  729 | 1070 | 1127 | 1119 | 1155 | 1139 | 1150 |
+| b13_ws7             |  731 | 1069 | 1146 | 1097 | 1141 | 1126 | 1154 |
+| b17_hoist           |  730 | 1108 | 1140 | 1125 | 1164 | 1149 | 1156 |
+| b20_bkn             |  730 | 1110 | 1146 | 1145 | 1180 | 1166 | 1172 |
+| triton_generic      |  669 |  959 |  980 |  947 |  987 |  968 | 1000 |
+| triton_blackwell    |  671 | 1156 | 1254 | 1280 | 1299 | 1308 | 1324 |
+| triton_blackwell_kn |  672 | 1204 | 1255 | 1292 | 1305 | 1310 | 1324 |
+| cuBLAS BF16         |  883 | 1452 | 1413 | 1456 | 1485 | 1453 | 1453 |
 
 For reference, gau-nernst's v7 reaches ~1316 TFLOPS at 8192³, and cuBLAS BF16
-on B200 is in the ~1700–1800 TFLOPS range — so we're at ~67% of cuBLAS.
+on B200 is in the ~1700–1800 TFLOPS theoretical range.  Our b17 is at ~80%
+of cuBLAS at 8192; the canonical Triton Blackwell kernel reaches ~91%.
+
+### Triton Blackwell autotuned configs (for reference)
+
+Triton's autotuner picks the same tile geometry as our b17 at every size,
+plus turns on three Blackwell-specific features we haven't fully replicated:
+
+| Size | BM | BN | BK | NS | num_warps | WARP_SPECIALIZE | EPILOGUE_SUBTILE | FLATTEN |
+|------|----|----|----|----|----|-----|----|----|
+| 2048 | 128 | 256 | 64 | 4 | 4 | **False** | True | True |
+| 3072 | 128 | 256 | 64 | 4 | 4 | True | True | True |
+| 4096 | 128 | 256 | 64 | 4 | 4 | True | True | True |
+| 5120 | 128 | 256 | 64 | 4 | **8** | True | True | True |
+| 6144 | 128 | 256 | 64 | 4 | 4 | True | True | True |
+| 7168 | 128 | 256 | 64 | 4 | **8** | True | True | True |
+| 8192 | 128 | 256 | 64 | 4 | **8** | True | True | True |
+
+**Three Triton features that account for its ~150 TFLOPS lead over our b17:**
+
+1. **`WARP_SPECIALIZE=True`** — same idea as our b12_ws (warp-0 = TMA, warp-1
+   = MMA, etc).  Triton turns this off at 2048 because the warp-spec setup
+   overhead doesn't amortize at small sizes; we keep it on everywhere.
+
+2. **`EPILOGUE_SUBTILE=True`** — splits the C-store into two N-half writes
+   so the NEXT tile's MMA can start *while the current tile's first half is
+   still being written to GMEM*.  Software pipelining at the epilogue
+   boundary.
+
+3. **`FLATTEN=True`** — Triton-compiler-only knob that flattens the outer
+   (persistent tile) loop with the inner (K) loop into a single iteration
+   space for scheduling.  Unlocks more aggressive reordering across tile
+   boundaries — this is what makes persistent grid actually *win* (our
+   naive b15_pg was a serial outer loop and lost perf).
+
+These three together implement the v6-equivalent "persistent + cross-tile
+pipelining" that we didn't manage to replicate by hand.  `num_warps=8`
+(vs our 4) at large sizes is the only other notable knob — gives more
+threads to spread the per-CTA work across.
+
+### K-major B variant (`triton_blackwell_kn`)
+
+Same kernel as `triton_blackwell` but B's tensor descriptor is built over
+`(K, N)` directly (no transpose).  Performance is equal or slightly better
+than the transposed variant.  Triton's `tl.dot` picks the right MMA
+descriptor encoding internally based on which dimension is contiguous —
+exactly the abstraction we hit a wall on in our b16_bkn attempt.
+
+We finally cracked it in `b20_bkn` (see section above) by diffing
+Triton's PTX: the K-major selector lives at bit 16 of the tcgen05
+instruction descriptor, not in the matrix descriptor where we'd been
+looking.
 
 ### Observations from the wider sweep
 
