@@ -86,6 +86,7 @@ IMPLEMENTATIONS = {
     "b13_ws7": ("mymatmul.gpu.blackwell.matmul_b13_ws7.matmul_b13_ws7", None, torch.bfloat16),
     "b14_smr": ("mymatmul.gpu.blackwell.matmul_b14_smr.matmul_b14_smr", None, torch.bfloat16),
     "b15_pg":  ("mymatmul.gpu.blackwell.matmul_b15_pg.matmul_b15_pg",   None, torch.bfloat16),
+    "b17_hoist": ("mymatmul.gpu.blackwell.matmul_b17_hoist.matmul_b17_hoist", None, torch.bfloat16),
 }
 
 SIZES = [128, 256, 512, 1024, 2048, 4096, 8192]
