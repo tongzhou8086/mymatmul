@@ -598,9 +598,12 @@ __device__ __forceinline__ void b22_p_impl(
         }
     }
 
-    // Sync before next persistent-loop iteration begins overwriting SMEM
-    // (the A/B ring buffer slots double as the C_sh staging area).
-    __syncthreads();
+    // No end-of-body __syncthreads needed: the next iter's mbarrier_init
+    // is followed by its own __syncthreads, which also gates against any
+    // C_sh-aliased-A/B race.  The int4 writeback reads of C_sh complete
+    // synchronously (the int4 instruction loads SMEM into registers
+    // before the store retires), so by the time any warp arrives at the
+    // next iter's start-of-body sync, its C_sh reads are done.
     }   // ── end persistent outer loop ──
 
     // Deferred TMEM dealloc: only after the CTA has processed all its tiles.
