@@ -614,16 +614,41 @@ Everything else inside the loop body is **byte-identical to b20_bkn**.
 | 7168 |  1169.6 |  1152.8 |  −1.4% |
 | 8192 |  1177.6 |  1162.1 |  −1.3% |
 
-**The pattern matches the theory exactly.**  Persistent wins where the
-non-persistent grid had a bad tail wave (3072 / 4096 / 5120) — the CTAs
-keep working uniformly to the end instead of leaving most SMs idle in a
-short tail.  Persistent loses at the sizes where the tail wave was
-already mostly full (6144 / 7168 / 8192) — the per-tile overhead
-(mbarrier re-init + two `__syncthreads`) costs more than the tail-fix
-saves when each CTA does 10+ tiles.
-
 The autotuner picks `(BN=256, BK=64, NS=4)` for both kernels at every
 size, confirming the comparison is apples-to-apples.
+
+### What predicts the sign of the delta
+
+The natural first guess was **tail-wave utilization** — that persistent
+wins when non-persistent's last wave is sparsely populated, because
+it spreads work uniformly across all SMs instead of leaving (NUM_SMS −
+tail) SMs idle in the final wave.  But the data doesn't support that:
+
+| Size | tail util | tiles/CTA | Δ      |
+|-----:|----------:|----------:|-------:|
+| 3072 | **95%**   | 1-2       | **+1.7%** ← best tail util, big win |
+| 4096 | 46%       | 3-4       | +1.7% |
+| 5120 | **41%**   | 5-6       | +0.9% ← worst tail util, smaller win |
+| 6144 | 78%       | 7-8       | −0.5% |
+| 7168 | 59%       | 10-11     | **−1.5%** ← middling tail util, biggest loss |
+| 8192 | 84%       | 13-14     | −1.2% |
+
+There's no monotonic relationship with tail_util.  What **is**
+monotonic is **tiles/CTA**: persistent's delta goes from +1.7% at 1-2
+tiles/CTA down to −1.5% at 10-11 tiles/CTA, crossing zero around
+~6 tiles/CTA.
+
+This fits a different theory: persistent has a **fixed one-time benefit**
+(fewer total CTA launches: 148 instead of N) and a **per-tile cost**
+(`mbarrier_init` + 2× `__syncthreads` paid in every outer-loop iter).
+At small tiles/CTA the per-tile cost is paid 1-4 times and the launch
+savings dominate; at large tiles/CTA the per-tile cost compounds 10-14×
+and overruns the fixed savings.
+
+(In theory a persistent grid would also gain by hiding the "idle SMs
+during the tail wave," but that gain shows up as `tail_util · tile_time`
+saved — at most ~one tile-time of headroom — and isn't where the
+observed signal sits.)
 
 ### What's left for step B (`b22_pe`)
 
