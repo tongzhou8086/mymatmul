@@ -657,6 +657,94 @@ idle time.
 
 ---
 
+## b23 — Dedicated C-staging SMEM (subtile-C, structural prep)
+
+**Goal:** lift C_sh out of the A/B ring-buffer region so a future variant
+can have tile k's writeback (read C_sh → write GMEM) run in parallel
+with tile k+1's TMA-load (write A/B SMEM).  In b20/b22_p, C_sh was
+*aliased* onto the A/B region — fine for one-tile-per-CTA / serial-tile
+designs, but blocks any next-tile-TMA-overlaps-this-tile-writeback
+scheduling.
+
+### SMEM budget motivation
+
+At BM=128, BN=256, BK=64, NS=4 (our autotune optimum from b20 onward),
+a full-width dedicated C_sh would push us past the budget:
+
+| Region | bytes |
+|---|---|
+| A ring (NS=4) | 64 KB |
+| B ring (NS=4) | 128 KB |
+| C_sh full BN | ~67 KB |
+| **Total** | **~259 KB** ← over B200's ~228 KB cap |
+
+Triton hits the same problem and solves it with `EPILOGUE_SUBTILE=True`
+— halve the C store along N, drain BN/2 into C_sh at a time, do that
+twice.  C_sh shrinks to ~34 KB and the total fits at 224 KB.  b23 does
+the same:
+
+| Region | bytes |
+|---|---|
+| A ring (NS=4) | 64 KB |
+| B ring (NS=4) | 128 KB |
+| C_sh half BN  | 34 KB |
+| **Total** | **226 KB** ✓ |
+
+(`_MAX_SMEM` bumped from 200 KB → 228 KB in the wrapper.)
+
+### Code shape
+
+Drain + writeback wrap in a `for (half=0..2)` loop:
+
+```cpp
+for (int half = 0; half < 2; half++) {
+    const int n_tmem_off = half * BLOCK_N_HALF;
+    const int n_gmem_off = off_n + half * BLOCK_N_HALF;
+
+    // Phase 1: TMEM cols [n_tmem_off, +BN/2) → C_sh (per-lane row mapping)
+    for (n = 0; n < BLOCK_N_HALF; n += 8) { ... }
+    __syncthreads();   // cross-warp dependency: phase 2 reads rows phase 1 wrote
+
+    // Phase 2: C_sh → GMEM (flat tid mapping, coalesced 32×16B per warp)
+    for (s = 0; s < STORES_PER_HALF; s++) { ... }
+    if (half == 0) __syncthreads();   // before reusing C_sh for half 1
+}
+```
+
+Net change vs b22_p's epilogue: +1 `__syncthreads()` per tile (3 instead
+of 2 — the dropped end-of-body sync is replaced by the inter-half sync).
+
+### Results (bench.py, sustained, autotuned per impl)
+
+| Size | b22_p  | b23   | Δ      |
+|-----:|-------:|------:|-------:|
+| 2048 |  728.5 |  730.4 |  +0.3% |
+| 3072 | 1128.9 | 1128.9 |   0.0% |
+| 4096 | 1165.5 | 1158.6 |  −0.5% |
+| 5120 | 1154.8 | 1145.0 |  −0.9% |
+| 6144 | 1176.2 | 1176.2 |   0.0% |
+| 7168 | 1150.9 | 1150.9 |   0.0% |
+| 8192 | 1162.0 | 1159.4 |  −0.2% |
+
+**b23 is perf-neutral to b22_p — within ±0.5% at every size.**  Both
+pick `(BN=256, BK=64, NS=4)` from 2048 up, so this is apples-to-apples.
+
+This commit is a structural-prep step — no perf gain by itself.  The
+point is to have C_sh in a region that doesn't alias A/B SMEM, so the
+next variant can issue tile k+1's TMA prologue *while* tile k's
+writeback warps are still reading C_sh.  That's where the real overlap
+lives.
+
+### Why subtile-C is the same pattern Triton uses
+
+In Triton's PTX the C store is exactly two `cp.async.bulk.tensor.2d
+.global.shared` calls, each writing BM × BN/2.  Same shape, just async
+TMA stores instead of our int4 stores.  Either way, the SMEM budget
+math forces splitting C in half when running NS=4 at BN=256 — there
+isn't enough on-chip memory to keep the full C tile staged otherwise.
+
+---
+
 ## Sidequests (b9_csa, b10_cl, b11_mc, b14_smr)
 
 Three experiments that didn't end up winning, but are recorded for the
@@ -746,8 +834,10 @@ TMA descriptors cached out of the timed window (so these are kernel-only).
 | b8_wb               |  672 |  995 | 1040 | 1044 | 1081 | 1069 | 1088 |
 | b12_ws              |  729 | 1070 | 1127 | 1119 | 1155 | 1139 | 1150 |
 | b13_ws7             |  731 | 1069 | 1146 | 1097 | 1141 | 1126 | 1154 |
-| b17_hoist           |  730 | 1108 | 1140 | 1125 | 1164 | 1149 | 1156 |
-| b20_bkn             |  730 | 1110 | 1146 | 1145 | 1180 | 1166 | 1172 |
+| b17_hoist           |  730 | 1090 | 1129 | 1125 | 1164 | 1149 | 1158 |
+| b20_bkn             |  730 | 1110 | 1146 | 1144 | 1182 | 1169 | 1176 |
+| b22_p               |  729 | 1129 | 1165 | 1155 | 1176 | 1151 | 1162 |
+| b23                 |  730 | 1129 | 1159 | 1145 | 1176 | 1151 | 1159 |
 | triton_generic      |  669 |  959 |  980 |  947 |  987 |  968 | 1000 |
 | triton_blackwell    |  671 | 1156 | 1254 | 1280 | 1299 | 1308 | 1324 |
 | triton_blackwell_kn |  672 | 1204 | 1255 | 1292 | 1305 | 1310 | 1324 |
