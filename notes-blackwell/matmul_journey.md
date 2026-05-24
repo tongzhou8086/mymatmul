@@ -959,3 +959,77 @@ Wave-utilization quick reference for the sweep:
 | 6144 | (48, 24)         | 1152       | 8.73  | 73%  |
 | 7168 | (56, 28)         | 1568       | 11.88 | 88%  |
 | 8192 | (64, 32)         | 2048       | 15.52 | 52%  |
+
+---
+
+## Status check (post b22/b23/b24/b25/b26)
+
+After exploring persistent grid (b22_p, neutral-to-mixed), dedicated
+C-staging SMEM (b23, structural prep), cluster launch alone (b24_cl,
+neutral as expected), and two epilogue micro-optimizations (b25_ep
+software-pipelined LDs and b26_w32 single wide LD, both neutral) —
+**b20_bkn and b22_p remain our best variants depending on size.**
+
+### Wide sweep, 2048 → 10240, single session, bench.py defaults
+
+| Size  | triton_blackwell | b20_bkn | b22_p  | cublas_bf16 | best ours / cublas |
+|------:|-----------------:|--------:|-------:|------------:|:------------------:|
+|  2048 |    615.7         | **730.4** |  730.4 |    880.1    |       83%          |
+|  3072 |   1159.3         |  1108.9 | **1110.9** |    1381.1    |       80%          |
+|  4096 |   1231.4         |  1109.0 | **1127.3** |    1382.8    |       82%          |
+|  5120 |   1266.0         |  1106.5 | **1124.3** |    1402.1    |       80%          |
+|  6144 |   1269.0         | **1144.4** |  1140.7 |    1456.0    |       79%          |
+|  7168 |   1268.8         | **1127.4** |  1115.0 |    1424.2    |       79%          |
+|  8192 |   1287.4         | **1134.9** |  1117.3 |    1410.8    |       80%          |
+|  9216 |   1283.7         | **1107.8** |  1088.9 |    1397.4    |       79%          |
+| 10240 |   1287.3         | **1104.9** |  1091.2 |    1365.4    |       81%          |
+
+### Five observations from this final sweep
+
+1. **b20_bkn ↔ b22_p crossover lives at 5120-6144**, exactly as the
+   per-tile-overhead model predicts (tiles/CTA crosses ~6 there).  b22_p
+   wins at 3072-5120 (mid-size, few tiles/CTA, fixed-launch-savings
+   dominates), b20_bkn wins at 6144+ (more tiles/CTA, per-tile sync
+   overhead dominates).
+
+2. **Our best at any size sits at 79-83% of cuBLAS — flat across sizes.**
+   No tile parameter we autotune over (BN, BK, NS) closes the gap further.
+   This 17-21% headroom IS the structural ceiling of "single-CTA,
+   `cta_group::1` MMA, 4-warp design."
+
+3. **At 2048 we beat Triton by 19%.**  Triton's `WARP_SPECIALIZE` setup
+   overhead doesn't amortize at this size (Triton autotune disables WS
+   at 2048 — see [autotuned-configs table](#triton-blackwell-autotuned-configs-for-reference)).
+   Our simpler 4-warp design wins where the kernel-launch + WS-init
+   dance is a large fraction of total time.
+
+4. **Triton catches cuBLAS at large sizes** (94% at 10240) without
+   `cta_group::2`.  Their persistent + EPILOGUE_SUBTILE + WS combination
+   does most of cuBLAS's work.  cuBLAS's residual 6-10% lead over Triton
+   at large sizes is almost certainly the 2-CTA cluster MMA.
+
+5. **The ~17-21% gap from us to cuBLAS aligns with the magnitude of
+   gau-nernst v4→v5 (= `cta_group::2`).**  Confirms the path forward
+   if we want to close that gap.
+
+### Absolute-number drift across sessions (real but doesn't change ratios)
+
+Today's wide-sweep numbers run consistently ~3-5% below earlier journey
+sessions for the same kernels — e.g., **b20_bkn at 8192 measures 1135
+today vs 1176 in the earlier-recorded wide sweep**.  This is real
+session-to-session drift on the shared B200 cluster:
+
+- **Thermal state varies** between sessions (we observed GPUs at
+  34-57°C across different times).  Sustained-clock targets shift.
+- **Tenant contention on HBM** can vary depending on co-tenant load.
+- **Autotuner flip-flops** at large sizes where NS=3 and NS=4 are
+  within ~1% — bad measurements during autotune can lock in the wrong
+  config.
+
+What stays **stable across sessions** is the *relative* comparison
+between implementations within a single bench run: the b20/b22
+crossover sits at 5120-6144 in every run, the best-of-ours/cuBLAS
+ratio stays 79-83%, and Triton's gap to cuBLAS shrinks with size in
+every run.  So **for delta-tracking, run all implementations
+together in the same session**; trust the ratios, not the absolute
+TFLOPS.
