@@ -1134,3 +1134,139 @@ Symptom looks identical to "K-major B + cluster doesn't work" and
 sent us on a wild-goose-chase port to MN-major B before we found the
 real cause.  When porting from gau-nernst's 3D-TMA-only helpers to
 2D, this is the line item that's easiest to miss.
+
+---
+
+## b35_sw — chunked CTA swizzle for L2 reuse
+
+Started from a "more stages helps" autotune observation: at NS=4
+through NS=7 on b34_cl2_kn at 8192, perf scales +25% (1172 → 1462
+in the autotune, ~1184 in the median bench).  Pipeline depth is
+still binding — the MMA warp is waiting on `tile_ready` at small
+NS.  But what about *large shapes*?
+
+The wide sweep showed b34_cl2_kn and b32_v7 both *degrading* past
+~7168, while Triton stayed flat at ~1270 TFLOPS through 10240.  That
+points squarely at L2 reuse: at small grids everything fits in L2 so
+walk order doesn't matter; at large grids the working set spills and
+walk order becomes a major factor.  Triton's autotuner picks
+`GROUP_SIZE_M=8` for our shape — a chunked rasterization that keeps
+8 M-tile-rows worth of B in L2 at a time before advancing M.
+
+### The change
+
+~15 lines.  Replace b34's N-major-across-one-M-stripe walk:
+
+```cpp
+constexpr int GROUP_M = 2;
+const int grid_n = N / BLOCK_N;
+const int bid_m  = bid / (grid_n * GROUP_M) * GROUP_M + (bid % GROUP_M);
+const int bid_n  = (bid / GROUP_M) % grid_n;
+```
+
+with Triton's chunked swizzle applied at the **cluster-tile**
+granularity:
+
+```cpp
+constexpr int GROUP_M_INTRA = CTA_GROUP;   // 2 — cluster pair, fixed
+constexpr int GROUP_SIZE_M  = 8;           // cluster-rows per swizzle chunk
+const int grid_m = M / BLOCK_M;
+const int grid_n = N / BLOCK_N;
+const int cluster_id       = bid / GROUP_M_INTRA;
+const int which_in_cluster = bid % GROUP_M_INTRA;
+const int num_cluster_m    = grid_m / GROUP_M_INTRA;
+const int num_cluster_in_group = GROUP_SIZE_M * grid_n;
+const int group_id      = cluster_id / num_cluster_in_group;
+const int first_clust_m = group_id * GROUP_SIZE_M;
+const int gsm        = min(num_cluster_m - first_clust_m, GROUP_SIZE_M);
+const int cluster_m  = first_clust_m + (cluster_id % gsm);
+const int cluster_n  = (cluster_id % num_cluster_in_group) / gsm;
+const int bid_m = cluster_m * GROUP_M_INTRA + which_in_cluster;
+const int bid_n = cluster_n;
+```
+
+The trick: do the chunked-walk arithmetic on `cluster_id` (each
+cluster owns a 2·BM × BN cluster-tile), not on raw `bid`.  That
+preserves the cluster's adjacent-M-rows constraint for
+`cta_group::2` MMA while letting the global walk order be
+L2-friendly.  Cost is one extra divmod per CTA, no other changes.
+
+### Wide sweep 4096 → 16384
+
+| Shape  | b35_sw | b34_kn | b32_v7 | triton | cuBLAS | b35/cuBLAS |
+|-------:|-------:|-------:|-------:|-------:|-------:|----------:|
+|  4096  | 1166   | 1148   | 1328   | 1209   | 1328   | 88%       |
+|  5120  | 1207   | 1187   | 1317   | 1243   | 1386   | 87%       |
+|  6144  | **1272** | 1207 | 1328   | 1265   | 1403   | 91%       |
+|  7168  | **1268** | 1201 | 1262   | 1251   | 1381   | 92%       |
+|  8192  | **1272** | 1184 | 1226   | 1262   | 1371   | 93%       |
+|  9216  | **1272** | 1160 | 1213   | 1255   | 1362   | 93%       |
+| 10240  | **1281** | 1151 | 1171   | 1276   | 1369   | 94%       |
+| 11264  | **1295** | 1077 | 1149   | 1269   | 1362   | **95%**   |
+| 12288  | 1286   | 1052   | 1136   | 1267   | 1417   | 91%       |
+| 13312  | **1285** | 1032 | 1120   | 1275   | 1357   | **95%**   |
+| 14336  | **1296** | 1049 | 1100   | 1273   | 1355   | **96%**   |
+| 15360  | **1303** | 1032 | 1102   | 1263   | 1427   | 91%       |
+| 16384  | **1300** | 1030 | 1063   | 1260   | 1426   | 91%       |
+
+### Three headline observations
+
+1. **b35_sw is flat ~1270-1300 TFLOPS from 6144 to 16384.**  The
+   degradation that hits b34 (-17%) and b32_v7 (-20%) at large sizes
+   completely disappears.  b32_v7's persistent-grid static
+   `tile_id += NUM_SMS` round-robin can't compete with explicit
+   L2-aware scheduling at this granularity — its sophisticated
+   structure (TMEM ping-pong, dedicated epilogue warps) doesn't
+   help if A/B keep cache-thrashing.
+
+2. **First hand-written kernel of ours to beat Triton.**  At every
+   shape ≥ 6144, b35_sw leads Triton by 7-40 TFLOPS.  Triton is also
+   flat (~1260-1275), but at a lower steady state — its autotuned
+   `GROUP_SIZE_M=8` is the *same* swizzle as ours, so the gap is
+   coming from elsewhere (smaller per-stage SMEM lets us go to NS=7;
+   Triton's WS adds setup overhead our 4-warp kernel skips).
+
+3. **96% of cuBLAS at 14336 (best ratio so far).**  Up from b20's
+   ~80% ceiling.  The full progression for this single output:
+
+   ```
+   b20_bkn     ~1110     78%   single CTA, 4 stages
+   b30_v5       1184     85%   cluster + 3D TMA + warp-spec
+   b32_v7       1100     78%   v5 + persistent + TMEM ping-pong + ws-epi
+   b34_cl2_kn   1049     74%   b20 + cluster only (N-major walk)
+   b35_sw       1296     96%   b34 + chunked L2 swizzle
+   ```
+
+   v7 actually *regresses* at 14336 vs v5 because its persistent
+   scheduling assumptions break — confirming that for large shapes,
+   **scheduling order > pipeline cleverness**.
+
+### Why the small-shape regression (4096-5120)
+
+At 4096, `grid_m = 32`, `num_cluster_m = 16`.  With `GROUP_SIZE_M=8`
+that's exactly 2 swizzle groups in M.  Each group walks all 16
+N-tiles before advancing — so the *first* group's 8 M-rows × 16
+N-cols = 128 cluster-tiles are scheduled before the *second* group
+starts.  At small grids, this concentrates work too tightly in one
+region; the SMs at the "second group" SMs spend a long time idle
+waiting for the first group to drain.  Triton's WS path handles
+this better through dynamic per-tile scheduling.
+
+Likely fix: autotune `GROUP_SIZE_M` per shape.  4 or even 1 may win
+at 4096-5120; 8 is right for everything ≥ 6144 in our data.
+
+### What this round confirmed structurally
+
+- **The cluster trick alone is worth a few %**, but **the cluster
+  trick + L2 swizzle is worth ~10-15% over b20 across the whole
+  range**, with the gain growing with size.
+- **L2 walk order matters more than persistent grid + TMEM
+  ping-pong for large shapes.**  b32_v7 has all the v6/v7
+  machinery but loses to b35_sw at every shape ≥ 8192 because
+  scheduling assumptions don't hold.
+- **The "more stages helps → memory-latency bound" diagnosis was
+  correct, but the actual remediation was different from what I
+  initially suggested.**  More stages helps at moderate sizes
+  because pipeline depth hides TMA latency.  At large sizes the
+  bottleneck shifts to L2 thrash; the swizzle fixes it without
+  needing any more pipeline depth.
