@@ -324,8 +324,9 @@ __device__ __forceinline__ void b34_cl2_kn_impl(
             const uint32_t mb =
                 (uint32_t)__cvta_generic_to_shared(&mma_done_mbar[slot]);
             mbarrier_wait(mb, mma_done_phase[slot]);
-            mma_done_phase[slot] ^= 1;
+
             LOAD_TILE(slot, (k + NUM_STAGES - 1) * BLOCK_K);
+            mma_done_phase[slot] ^= 1;
         }
     } else if (cta_rank == 0 && warp_id == 1 && elect_sync()) {
         // MMA warp — only CTA 0 issues; cta_group::2 result lands in
@@ -358,7 +359,7 @@ __device__ __forceinline__ void b34_cl2_kn_impl(
             }
 
             mbarrier_wait(mb, tile_ready_phase[slot]);
-            tile_ready_phase[slot] ^= 1;
+            
             tcgen05_fence_after_thread_sync();
 
             #pragma unroll
@@ -369,6 +370,8 @@ __device__ __forceinline__ void b34_cl2_kn_impl(
             tcgen05_commit_mcast_g2(
                 (uint32_t)__cvta_generic_to_shared(&mma_done_mbar[slot]),
                 cta_mask);
+
+            tile_ready_phase[slot] ^= 1;
         }
 
         // Final deferred-arrive that fires both CTAs' all_mmas_done.
