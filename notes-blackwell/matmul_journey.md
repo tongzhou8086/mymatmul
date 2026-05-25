@@ -1270,3 +1270,54 @@ at 4096-5120; 8 is right for everything ≥ 6144 in our data.
   because pipeline depth hides TMA latency.  At large sizes the
   bottleneck shifts to L2 thrash; the swizzle fixes it without
   needing any more pipeline depth.
+
+### Mental model: what `GROUP_SIZE_M=8` actually means
+
+With CTA_GROUP=2 (2-CTA cluster), each "cluster tile" covers
+**2 × BM × BN = 256 × 256** of output.  GROUP_SIZE_M=8 means we walk
+**8 cluster-tiles = 16 CTA-tiles = 2048 M-rows** before advancing in N.
+
+Trace of the walk for the first group, grid_n=16:
+
+```
+cluster_id  cluster_m  cluster_n   bid_m (per CTA)
+     0          0          0       0, 1
+     1          1          0       2, 3
+     ...
+     7          7          0       14, 15   ← 16 CTA-rows for n=0 done
+     8          0          1       0, 1     ← back to top, n=1
+     ...
+    15          7          1       14, 15
+     ...
+   127          7         15       14, 15   ← group 0 done (8 × 16 tiles)
+   128          8          0       16, 17   ← group 1 starts
+```
+
+### L2 sizing arithmetic
+
+Within one group, the same 16 M-stripes of A are reused for every
+N-column.  A working set per group:
+
+```
+A working set = GROUP_SIZE_M × CTA_GROUP × BM × K × sizeof(bf16)
+              = 8 × 2 × 128 × K × 2 bytes
+              = 4096 × K bytes
+              = 32 MB at K=8192
+```
+
+B200 L2 is 132 MB total.  At GSM=8 we use ~32 MB for A working set,
+leaving plenty of headroom.  Larger GSM trades more A reuse for a
+bigger working set:
+
+| GSM | A stripes | working set (K=8192) | L2 fit | A reuse pattern |
+|-----|-----------|----------------------|--------|-----------------|
+|  1  |  2        |  ~4 MB               | yes    | none (N-major)  |
+|  4  |  8        |  ~16 MB              | yes    | partial         |
+|  8  | 16        |  ~32 MB              | yes    | full            |
+| 16  | 32        |  ~64 MB              | yes    | full + headroom |
+| 32  | 64        |  ~128 MB             | tight  | spills          |
+
+Below ~4 the swizzle degenerates to N-major (no A reuse).  Above ~16
+the working set starts crowding other allocations.  The sweet spot is
+shape-dependent — Triton's autotuner picks 8 at most shapes — and an
+explicit GSM autotune is the natural next step.

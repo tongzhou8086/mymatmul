@@ -12,6 +12,46 @@
 //
 // Inherited from b34_cl2_kn: K-major B, no transpose, same API as b20.
 //
+// ── Walk pattern (GROUP_SIZE_M=8, CTA_GROUP=2) ─────────────────────────────
+//
+// A "cluster tile" = CTA_GROUP × BM rows × BN cols = 256 × 256 of output.
+// One group block = GROUP_SIZE_M cluster-tiles in M × grid_n in N.  So at
+// GROUP_SIZE_M=8: one group covers 16 CTA-tiles (= 2048 M-rows) × grid_n
+// CTA-tiles in N.
+//
+// Within a group, the walk is M-major: visit cluster_m = 0..7 for
+// cluster_n=0, then cluster_m = 0..7 for cluster_n=1, etc.  Trace for
+// the first group with grid_n=16:
+//
+//   cluster_id  cluster_m  cluster_n   bid_m (per CTA)
+//        0          0          0       0, 1
+//        1          1          0       2, 3
+//        ...
+//        7          7          0       14, 15   ← 16 CTA-rows for n=0 done
+//        8          0          1       0, 1     ← back to top, n=1
+//        ...
+//       15          7          1       14, 15   ← 16 CTA-rows for n=1
+//        ...
+//      127          7         15       14, 15   ← group 0 done
+//      128          8          0       16, 17   ← group 1, next 8 cluster_m
+//        ...
+//
+// L2 reuse logic: within one group, the same 16 M-stripes of A are
+// reused for every N-column.  A working set per group = 16 × BM × K × 2
+// bytes = 32 MB at K=8192 (BF16), well inside B200's 132 MB L2.  B is
+// streamed contiguously per N-column; no L2 reuse expected there.
+//
+// Larger GROUP_SIZE_M trades more A reuse for a bigger working set:
+//   GSM=1   →   2 M-stripes × K   →   ~4 MB A working set, no reuse
+//   GSM=4   →   8 M-stripes × K   →  ~16 MB A working set, partial reuse
+//   GSM=8   →  16 M-stripes × K   →  ~32 MB A working set, full reuse
+//   GSM=16  →  32 M-stripes × K   →  ~64 MB A working set (still fits L2)
+//
+// Below ~GSM=4 the walk degenerates into ~N-major (no A reuse), above
+// ~GSM=16 the working set starts spilling L2 (at K=8192).  The sweet
+// spot is shape-dependent; GSM=8 was Triton's autotuner pick for our
+// kernel's parameters at most shapes.
+//
 // The N-axis split is unchanged — each CTA still owns BN/2 contiguous
 // N columns.  In K-major, that's a (BK, BN/2) tile per CTA per stage,
 // loaded as (BN/2)/64 sub-tiles of (BK, 64) instead of (BK/64) sub-tiles
