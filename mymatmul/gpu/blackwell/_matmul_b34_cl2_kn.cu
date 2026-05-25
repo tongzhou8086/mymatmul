@@ -222,6 +222,10 @@ __device__ __forceinline__ void b34_cl2_kn_impl(
     const int bid_n  = (bid / GROUP_M) % grid_n;
     const int off_m  = bid_m * BLOCK_M;
     const int off_n  = bid_n * BLOCK_N;
+    // Per-CTA N base for B loads: each CTA covers a contiguous slab of
+    // BN_LOCAL columns starting here.  Loop-invariant — hoisted out of
+    // LOAD_TILE so it isn't recomputed per K-iter.
+    const int off_n_local = off_n + cta_rank * BLOCK_N_LOCAL;
 
     // ── SMEM layout (per CTA) ───────────────────────────────────────────────
     //   A[NS][BK/64][BM][64]
@@ -300,7 +304,7 @@ __device__ __forceinline__ void b34_cl2_kn_impl(
         for (int _n = 0; _n < BLOCK_N_LOCAL / 64; _n++) {                               \
             tma_2d_load(B_SMEM_SLOT(_slot) + _n * BLOCK_K * 128,                        \
                         B_tmap,                                                         \
-                        off_n + cta_rank * BLOCK_N_LOCAL + _n * 64,                     \
+                        off_n_local + _n * 64,                                          \
                         (k0_),                                                          \
                         _mb_cta0);                                                      \
         }                                                                               \
@@ -399,14 +403,15 @@ __device__ __forceinline__ void b34_cl2_kn_impl(
     const int lane   = tid % WARP_SIZE;
     const int my_row = warp_id * 32 + lane;     // 0..BM-1 within this CTA
 
+    // TMEM row base for this warp on this CTA — loop-invariant in `n`.
+    const uint32_t taddr_row_base =
+        taddr + (((uint32_t)(cta_rank * BLOCK_M + warp_id * 32)) << 16);
+
     // Phase 1: TMEM → SMEM.
     #pragma unroll
     for (int n = 0; n < BLOCK_N; n += 8) {
         float tmp[8];
-        const uint32_t addr =
-            taddr
-            + (((uint32_t)(cta_rank * BLOCK_M + warp_id * 32)) << 16)
-            + (uint32_t)n;
+        const uint32_t addr = taddr_row_base + (uint32_t)n;
         tcgen05_ld_32x32b_x8(addr, tmp);
         tcgen05_wait_ld();
 
