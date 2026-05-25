@@ -1033,3 +1033,104 @@ ratio stays 79-83%, and Triton's gap to cuBLAS shrinks with size in
 every run.  So **for delta-tracking, run all implementations
 together in the same session**; trust the ratios, not the absolute
 TFLOPS.
+
+---
+
+## gau-nernst v5/v6/v7 ports + the b20 + cluster experiment
+
+After confirming the ~17-21% structural ceiling above came from the
+single-CTA design, we ported gau-nernst's v5/v6/v7 verbatim into our
+pycuda plumbing (b30/b31/b32) and built a minimal b20-style "b20 +
+cluster" kernel (b33/b34) to isolate the cluster contribution from
+the v6/v7 extras.
+
+### What each port adds on top of the previous
+
+- **b30_v5**  — 2-SM cluster + warp-spec TMA/MMA + single tmem buffer.
+  Same scope as b33 but with 3D TMA descriptors (one TMA bulk per
+  operand per stage) and gau-nernst's epilogue (uncoalesced strided
+  writes).
+- **b31_v6**  — v5 + persistent grid (148 CTAs, 1 per SM) +
+  double-buffered TMEM accumulator + 4 dedicated epilogue warps
+  (6 warps total).  TMEM ping-pong lets the next K-loop start MMAing
+  while the previous tile's epilogue is still draining its TMEM.
+- **b32_v7**  — v6 + cleaner descriptor encoding (`AB_desc` precomputed,
+  MMA inner loop only adds the +32-byte K-step) + MMA-warp does the
+  TMEM alloc in-line (overlapped with the TMA prologue) + fused
+  TMEM→GMEM epilogue (no SMEM staging, direct `cvt.rn.bf16x2` + `st`).
+
+### The minimal "b20 + cluster" — b33 / b34
+
+To pin down how much of the v5 lift comes from *just the cluster*
+versus the 3D TMA + everything else, we built two minimal cluster
+kernels on top of b20:
+
+- **b33_cl2**    — b20 warp-spec layout, 2D TMA, B taken as (N, K)
+  row-major (gau-nernst convention, with the transpose cached by the
+  Python wrapper).
+- **b34_cl2_kn** — same as b33 but B in (K, N) row-major directly
+  (no transpose) — preserving b20's nicer "no transpose required" API.
+
+Concrete changes vs b20 in either variant: ~150 LOC diff covering
+(1) TMA path (`.cta_group::2` modifier on the bulk, half-B per CTA,
+cluster-wide mbar with init count = CTA_GROUP, cross-CTA mbar
+routing via `& 0xFEFFFFFF`); (2) MMA path (`tcgen05.mma.cta_group::2`,
+idesc MMA_M = BM*CTA_GROUP, `tcgen05.commit_mcast` for both CTAs);
+(3) init/sync (cluster barrier replaces `__syncthreads`);
+(4) epilogue (TMEM row addressing `cta_rank * BM + warp_id*32` to read
+the cluster-wide tile out of each CTA's local TMEM); (5) grid
+mapping (`GROUP_M=2` interleave so the cluster's two CTAs sit on
+adjacent M-rows).
+
+### Wide sweep, 4096 → 10240
+
+| Size  | b20_bkn | b34_cl2_kn | b30_v5  | b32_v7  | triton  | cuBLAS  |
+|------:|--------:|-----------:|--------:|--------:|--------:|--------:|
+|  4096 |  1109   |   1147     |  1167   | **1328**|  1207   | **1328**|
+|  5120 |  1106   |   1197     |  1164   |  1305   |  1254   | **1386**|
+|  6144 |  1130   |   1202     |  1189   |  1328   |  1268   | **1402**|
+|  7168 |  1107   |   1201     |  1172   |  1280   |  1243   | **1380**|
+|  8192 |  1111   |   1184     |  1184   |  1228   |  1265   | **1371**|
+|  9216 |  1078   |   1150     |  1168   |  1215   |  1258   | **1361**|
+| 10240 |  1073   |   1151     |  1071   |  1170   |  1276   | **1369**|
+
+### Five observations from this round
+
+1. **The cluster trick alone is worth +5-7%.**  b34_cl2_kn at ~1150-1200
+   vs b20 at ~1080-1130.  About half of the lift is the deeper
+   pipeline (NS goes from 4 to 7 because per-stage SMEM drops from
+   48 KiB to 32 KiB once B is halved across CTAs); the rest is the
+   halved DRAM B-traffic and the 2x-MMA-per-issue effect.
+
+2. **K-major vs MN-major B is API-only, not perf** — b33_cl2 and
+   b34_cl2_kn are within ±10 TFLOPS at every shape.  The original
+   "K-major + cluster hangs" symptom was 100% the missing
+   `.cta_group::2` modifier on `cp.async.bulk.tensor.2d`, not
+   anything about the B layout.  Upstream's helpers only templated
+   the 3D variant, which is why we missed it adapting b20's 2D path.
+
+3. **v6 → v7 is +15-25 TFLOPS** (b31_v6 ~1180-1190 → b32_v7 ~1280-1320).
+   That's the cleaner descriptor encoding + overlapped TMEM alloc +
+   fused TMEM→GMEM epilogue.  Not free, but real.
+
+4. **b32_v7 ties cuBLAS at 4096³** (1328 vs 1328) and within 6% at
+   5120-6144³.  This is the first time we hit cuBLAS parity on any
+   shape with a hand-written kernel.
+
+5. **b32_v7 degrades past 7168**, hitting only 1170 at 10240 vs
+   cuBLAS's 1369.  The persistent grid's static `tile_id += NUM_SMS`
+   round-robin doesn't load-balance well when `num_tiles / NUM_SMS`
+   isn't a clean integer.  Triton stays flat (~1270) across the same
+   range because its WS + flatten + epilogue-subtile combination
+   adapts better.  v7's "best of small shapes, worst of large" curve
+   is the open frontier from here.
+
+### Debugging lesson worth keeping
+
+**`cp.async.bulk.tensor.2d.cta_group::2` is mandatory for cluster
+mode.**  Without it, peer-CTA TMA bulks silently fail to advance the
+cross-CTA mbar tx-count → hard deadlock with no error message.
+Symptom looks identical to "K-major B + cluster doesn't work" and
+sent us on a wild-goose-chase port to MN-major B before we found the
+real cause.  When porting from gau-nernst's 3D-TMA-only helpers to
+2D, this is the line item that's easiest to miss.
