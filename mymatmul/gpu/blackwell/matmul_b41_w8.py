@@ -131,7 +131,7 @@ def _tune(M, N, K):
             ms_med, _, _ = triton.testing.do_bench(
                 lambda bn=bn, bk=bk, ns=ns, kn=kn, sb=sb:
                     _launch(mod, kn, A, B, bn, bk, sb),
-                warmup=10, rep=50, quantiles=(0.5, 0.0, 1.0))
+                warmup=20, rep=200, quantiles=(0.5, 0.0, 1.0))
         except Exception as e:
             print(f"  [{idx+1}/{n}] BN={bn} BK={bk} NS={ns}  FAILED: {e}")
             continue
