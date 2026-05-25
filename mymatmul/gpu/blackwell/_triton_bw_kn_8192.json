@@ -1,0 +1,79 @@
+{
+  "shape": [
+    8192,
+    8192,
+    8192
+  ],
+  "best_config": "BLOCK_SIZE_M: 128, BLOCK_SIZE_N: 256, BLOCK_SIZE_K: 64, GROUP_SIZE_M: 8, WARP_SPECIALIZE: True, EPILOGUE_SUBTILE: True, FLATTEN: True, num_warps: 8, num_ctas: 1, num_stages: 4, maxnreg: None",
+  "best_config_kwargs": {
+    "BLOCK_SIZE_M": 128,
+    "BLOCK_SIZE_N": 256,
+    "BLOCK_SIZE_K": 64,
+    "GROUP_SIZE_M": 8,
+    "WARP_SPECIALIZE": true,
+    "EPILOGUE_SUBTILE": true,
+    "FLATTEN": true
+  },
+  "num_warps": 8,
+  "num_stages": 4,
+  "num_ctas": 1,
+  "metadata": {
+    "allowed_dot_input_precisions": [
+      "tf32",
+      "tf32x3",
+      "ieee",
+      "bf16x3",
+      "bf16x6"
+    ],
+    "arch": "sm100",
+    "backend_name": "cuda",
+    "debug": false,
+    "default_dot_input_precision": "tf32",
+    "deprecated_fp8_dot_operand_dtypes": [
+      "fp8e4b15"
+    ],
+    "enable_fp_fusion": true,
+    "enable_reflect_ftz": true,
+    "extern_libs": [
+      [
+        "libdevice",
+        "/data/home/tong/miniconda3/lib/python3.13/site-packages/triton/backends/nvidia/lib/libdevice.10.bc"
+      ]
+    ],
+    "global_scratch_align": 128,
+    "global_scratch_size": 384,
+    "hash": "e316ced629fa766e5f703834a03331e9f58fc85a1f3e78eb10301c31389610a4",
+    "instrumentation_mode": "",
+    "ir_override": "None",
+    "launch_cooperative_grid": false,
+    "launch_pdl": false,
+    "max_num_imprecise_acc_default": 0,
+    "maxnreg": "None",
+    "name": "_matmul_bf16_bw_kn_kernel",
+    "num_ctas": 1,
+    "num_stages": 4,
+    "num_warps": 4,
+    "profile_scratch_align": 1,
+    "profile_scratch_size": 0,
+    "ptx_options": "None",
+    "ptx_version": "None",
+    "sanitize_overflow": true,
+    "shared": 458800,
+    "supported_fp8_dtypes": [
+      "fp8e4b15",
+      "fp8e4nv",
+      "fp8e5"
+    ],
+    "target": "GPUTarget(backend='cuda', arch=100, warp_size=32)",
+    "tensordesc_meta": [],
+    "tmem_size": 512,
+    "triton_version": "3.7.0",
+    "warp_size": 32
+  },
+  "name": "_matmul_bf16_bw_kn_kernel",
+  "shared": 458800,
+  "n_regs": null,
+  "n_spills": null,
+  "cluster_dims": null,
+  "triton_version": "3.7.0"
+}
