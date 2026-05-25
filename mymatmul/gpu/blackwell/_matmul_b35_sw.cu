@@ -357,8 +357,9 @@ __device__ __forceinline__ void b35_sw_impl(
             const uint32_t mb =
                 (uint32_t)__cvta_generic_to_shared(&mma_done_mbar[slot]);
             mbarrier_wait(mb, mma_done_phase[slot]);
-            mma_done_phase[slot] ^= 1;
+            
             LOAD_TILE(slot, (k + NUM_STAGES - 1) * BLOCK_K);
+            mma_done_phase[slot] ^= 1;
         }
     } else if (cta_rank == 0 && warp_id == 1 && elect_sync()) {
         // MMA warp — only CTA 0 issues; cta_group::2 result lands in
